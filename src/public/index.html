@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <!-- MANDATORY: Declare support for both light and dark themes -->
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("color-scheme") ?? "light dark";
+    } catch (e) {}
+  </script>
+  <meta name="theme-color" id="dynamic-theme-color" content="#4f46e5" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>NexusCRM Cloud — Sistema SaaS Profesional</title>
+
+  <!-- PWA Manifest & Dynamic Icons -->
+  <link rel="manifest" id="dynamic-manifest" href="/manifest.webmanifest" />
+  <link rel="icon" id="dynamic-favicon" type="image/svg+xml" href="/default-icon.svg" />
+  <link rel="apple-touch-icon" id="dynamic-apple-icon" href="/default-icon.svg" />
+
+  <!-- Tipografías Oficiales: Space Grotesk, Inter, Plus Jakarta Sans -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app"></div>
+  <!-- Contenedor global para Toasts con Popover API -->
+  <div id="global-toast-host" class="toast-host" data-position="top-right" aria-live="polite"></div>
+  <!-- Modal global de Confirmación con <dialog closedby="any"> -->
+  <dialog id="global-confirm-dialog" closedby="any" aria-labelledby="confirm-dialog-title"></dialog>
+  <!-- Modal global de Formularios (Roles / Usuarios) con <dialog closedby="any"> -->
+  <dialog id="global-form-dialog" closedby="any" aria-labelledby="form-dialog-title"></dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

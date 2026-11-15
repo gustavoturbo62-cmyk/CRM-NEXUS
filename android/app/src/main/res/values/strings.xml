@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">NexusCRM</string>
+    <string name="title_activity_main">NexusCRM</string>
+    <string name="package_name">com.nexuscrm.saas</string>
+    <string name="custom_url_scheme">com.nexuscrm.saas</string>
+</resources>

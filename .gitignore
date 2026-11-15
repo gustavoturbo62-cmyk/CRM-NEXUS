@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Environment variables & secrets
+.env
+.env.*
+
+# Runtime data (DB, WhatsApp session, media)
+data/
+
+# Scratch / temporary files
+scratch/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db

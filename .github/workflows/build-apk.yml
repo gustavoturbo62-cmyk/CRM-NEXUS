@@ -1,0 +1,84 @@
+name: Compilar APK Android (NexusCRM SaaS)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Compilar APK Nativo Android con Capacitor
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar Código Fuente
+        uses: actions/checkout@v4
+
+      - name: Configurar Java JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Instalar Dependencias de Node
+        run: npm install
+
+      - name: Compilar Frontend y Servidor TypeScript
+        run: npm run build
+
+      - name: Sincronizar Assets Web con Capacitor Android
+        run: npx cap sync android
+
+      - name: Asignar Permisos de Ejecución a Gradlew
+        run: chmod +x android/gradlew
+
+      - name: Compilar APK Debug de Android
+        run: |
+          cd android
+          ./gradlew assembleDebug --stacktrace --no-daemon
+
+      - name: Renombrar APK para Distribución
+        run: |
+          mkdir -p build-output
+          cp android/app/build/outputs/apk/debug/app-debug.apk build-output/NexusCRM-v1.0-debug.apk
+          echo "APK generado exitosamente en build-output/NexusCRM-v1.0-debug.apk"
+
+      - name: Subir APK como Artefacto de GitHub
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexusCRM-Android-APK
+          path: build-output/*.apk
+          retention-days: 30
+
+      - name: Crear Release Automático en GitHub (Solo en rama principal)
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: NexusCRM Android App v1.0.${{ github.run_number }}
+          draft: false
+          prerelease: false
+          body: |
+            ### 🚀 NexusCRM App Móvil Android (Compilación Automática)
+            - **Versión**: 1.0.${{ github.run_number }}
+            - **Commit**: ${{ github.sha }}
+            - **Características**:
+              - Bandeja de mensajes omnicanal tipo WhatsApp
+              - Notificaciones y sincronización en vivo
+              - Editor de fotos WhatsApp profesional integrado
+              - Reproductor de notas de voz WhatsApp con selector de velocidad (1x, 1.5x, 2x)
+              - Actualización híbrida automática
+          files: build-output/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,43 @@
+{
+  "name": "nexus-crm-saas",
+  "version": "1.0.0",
+  "description": "Sistema SaaS CRM Profesional en TypeScript, Node.js y PostgreSQL con PWA y Motor Global de Personalización",
+  "main": "dist/server/index.js",
+  "scripts": {
+    "build:server": "tsc -p tsconfig.server.json",
+    "build:client": "tsc -p tsconfig.client.json --noEmit && esbuild src/client/app.ts --bundle --outfile=dist/public/app.js --target=es2022 --format=esm --minify",
+    "copy:assets": "node scripts/copy-assets.cjs",
+    "build": "npm run build:server && npm run build:client && npm run copy:assets",
+    "start": "node dist/server/index.js",
+    "dev": "npm run build && node dist/server/index.js"
+  },
+  "dependencies": {
+    "@capacitor/core": "^8.5.3",
+    "@electric-sql/pglite": "^0.2.17",
+    "@types/qrcode": "^1.5.6",
+    "@whiskeysockets/baileys": "^7.0.0-rc14",
+    "bcryptjs": "^2.4.3",
+    "compression": "^1.7.5",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "ffmpeg-static": "^5.3.0",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.13.3",
+    "pino": "^10.4.0",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^8.5.3",
+    "@capacitor/cli": "^8.5.3",
+    "@types/bcryptjs": "^2.4.6",
+    "@types/compression": "^1.7.5",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/jsonwebtoken": "^9.0.8",
+    "@types/node": "^22.13.4",
+    "@types/pg": "^8.11.11",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3"
+  }
+}
