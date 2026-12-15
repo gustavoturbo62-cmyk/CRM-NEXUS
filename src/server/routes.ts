@@ -728,17 +728,20 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
     const body = req.body || {};
     const eventType = String(body.event || body.type || 'unknown');
     const rootData = body.data || body.payload || body;
-    const msgObj = rootData?.message || rootData;
-    console.log('[OCTUVIA-WEBHOOK]', eventType, JSON.stringify(body).slice(0, 400));
+    const objData = rootData?.object || rootData;
+    const msgObj = objData?.message || objData;
+    console.log('[OCTUVIA-WEBHOOK]', eventType, JSON.stringify(body).slice(0, 600));
 
     // Ignorar ecos de mensajes salientes enviados por nosotros mismos
-    const direction = String(msgObj?.direction || rootData?.direction || '').toLowerCase();
+    const direction = String(
+      msgObj?.direction || objData?.direction || rootData?.direction || ''
+    ).toLowerCase();
     if (direction === 'outbound' || msgObj?.from_me === true) {
       res.status(200).json({ received: true, ignored: 'outbound' });
       return;
     }
 
-    // Extraer texto o respuesta de botón/lista interactiva de Octuvia (soporta múltiples formatos)
+    // Extraer texto o respuesta de botón/lista interactiva de Octuvia (soporta data.object estilo Stripe)
     const incomingText = String(
       msgObj?.interactive?.button_reply?.title ||
         msgObj?.interactive?.button_reply?.id ||
@@ -746,37 +749,43 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
         msgObj?.interactive?.list_reply?.id ||
         msgObj?.button?.text ||
         msgObj?.content?.text ||
+        msgObj?.content?.body ||
         msgObj?.text?.body ||
         (typeof msgObj?.text === 'string' ? msgObj.text : '') ||
         msgObj?.body ||
         msgObj?.caption ||
-        rootData?.text ||
+        objData?.text ||
+        objData?.body ||
         ''
     ).trim();
 
     const senderHandle = String(
       msgObj?.from ||
+        msgObj?.from_number ||
+        msgObj?.phone ||
         msgObj?.sender?.phone ||
         msgObj?.sender?.id ||
         msgObj?.contact?.phone ||
         msgObj?.contact?.wa_id ||
-        rootData?.contact?.phone ||
+        objData?.from ||
+        objData?.contact?.phone ||
+        objData?.sender_id ||
         rootData?.from ||
-        rootData?.sender_id ||
         ''
     ).trim();
 
     const senderName = String(
       msgObj?.sender?.name ||
         msgObj?.contact?.name ||
-        rootData?.contact?.name ||
-        rootData?.sender_name ||
+        msgObj?.profile_name ||
+        objData?.contact?.name ||
+        objData?.sender_name ||
         senderHandle ||
         'Cliente Octuvia'
     ).trim();
 
     const rawPlatform = String(
-      msgObj?.platform || rootData?.platform || body?.platform || 'whatsapp'
+      msgObj?.platform || objData?.platform || rootData?.platform || body?.platform || 'whatsapp'
     ).toLowerCase();
     const channel = ['whatsapp', 'facebook', 'instagram', 'tiktok'].includes(rawPlatform)
       ? rawPlatform
