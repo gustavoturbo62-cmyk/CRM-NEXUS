@@ -1,0 +1,1626 @@
+import { BotFlowItem, BotNodeItem, BotNodeType, UserItem, CrmTagItem } from './types';
+import { svgIcon, IconName } from './icons';
+import { showSystemToast, showSystemConfirmModal, showSystemFormModal } from './theme-engine';
+
+export interface SimulatedTranscriptItem {
+  sender: 'customer' | 'bot' | 'system';
+  text: string;
+  nodeType?: string;
+  header?: string;
+  footer?: string;
+  buttons?: Array<{ id: string; title: string; description?: string }>;
+  listLabel?: string;
+  cta?: { label: string; url: string };
+  media?: { type: string; url: string; filename?: string };
+  location?: { name: string; address?: string; lat?: string; lng?: string };
+  template?: { name: string; lang: string };
+  flow?: { id: string; cta: string };
+}
+
+export interface BotBuilderState {
+  flows: BotFlowItem[];
+  selectedFlowId: number | null;
+  activeView: 'builder' | 'script';
+  selectedNodeId: string | null;
+  insertMenuAfterIndex: number | null; // -1 = start, 0..n = after node index
+  simulatorOpen: boolean;
+  simulatorInput: string;
+  simulatorMessages: string[];
+  simulatorTranscript: SimulatedTranscriptItem[];
+  flowsDrawerOpen?: boolean;
+  loading: boolean;
+}
+
+export function createInitialBotBuilderState(): BotBuilderState {
+  return {
+    flows: [],
+    selectedFlowId: null,
+    activeView: 'builder',
+    selectedNodeId: null,
+    insertMenuAfterIndex: null,
+    simulatorOpen: false,
+    simulatorInput: '',
+    simulatorMessages: [],
+    simulatorTranscript: [],
+    loading: false,
+  };
+}
+
+function escapeHtml(str: string): string {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
+function parseNodes(raw: BotNodeItem[] | string | undefined): BotNodeItem[] {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    try {
+      const p = JSON.parse(raw);
+      return Array.isArray(p) ? p : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function parseKeywords(raw: string[] | string | undefined): string[] {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    try {
+      const p = JSON.parse(raw);
+      return Array.isArray(p) ? p : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+const NODE_META: Record<
+  BotNodeType,
+  {
+    title: string;
+    badge: string;
+    color: string;
+    icon: IconName;
+    category: 'Flow' | 'Octuvia & Interactivos' | 'Action' | 'Flow Action';
+  }
+> = {
+  bot_says: { title: 'Bot Dice (Texto)', badge: 'Flow', color: '#10b981', icon: 'bot', category: 'Flow' },
+  customer_says: { title: 'Cliente Dice', badge: 'Flow', color: '#3b82f6', icon: 'user', category: 'Flow' },
+  menu_options: { title: 'Menú Numerado', badge: 'Flow', color: '#0ea5e9', icon: 'listChecks', category: 'Flow' },
+  interactive_buttons: { title: 'Botones Interactivos (3)', badge: 'Octuvia', color: '#4f46e5', icon: 'sparkles', category: 'Octuvia & Interactivos' },
+  interactive_list: { title: 'Lista Desplegable (10)', badge: 'Octuvia', color: '#0284c7', icon: 'listChecks', category: 'Octuvia & Interactivos' },
+  cta_url_button: { title: 'Botón CTA Enlace URL', badge: 'Octuvia', color: '#2563eb', icon: 'externalLink', category: 'Octuvia & Interactivos' },
+  send_media: { title: 'Enviar Multimedia / PDF', badge: 'Octuvia', color: '#0d9488', icon: 'image', category: 'Octuvia & Interactivos' },
+  octuvia_template: { title: 'Plantilla Octuvia / Meta', badge: 'Octuvia', color: '#7c3aed', icon: 'fileText', category: 'Octuvia & Interactivos' },
+  octuvia_flow: { title: 'WhatsApp Flow (Formulario)', badge: 'Octuvia', color: '#9333ea', icon: 'layout', category: 'Octuvia & Interactivos' },
+  send_location: { title: 'Enviar Ubicación', badge: 'Octuvia', color: '#059669', icon: 'mapPin', category: 'Octuvia & Interactivos' },
+  octuvia_webhook: { title: 'Webhook / API Externa', badge: 'Octuvia', color: '#475569', icon: 'link', category: 'Octuvia & Interactivos' },
+  create_ticket: { title: 'Crear Ticket', badge: 'Action', color: '#f59e0b', icon: 'ticket', category: 'Action' },
+  assign_agent: { title: 'Asignar a Asesor', badge: 'Action', color: '#ec4899', icon: 'userCheck', category: 'Action' },
+  add_tag: { title: 'Aplicar Etiqueta', badge: 'Action', color: '#14b8a6', icon: 'tag', category: 'Action' },
+  move_pipeline: { title: 'Mover en Pipeline CRM', badge: 'Action', color: '#6366f1', icon: 'kanban', category: 'Action' },
+  decision_box: { title: 'Caja de Decisión', badge: 'Flow Action', color: '#8b5cf6', icon: 'gitBranch', category: 'Flow Action' },
+  custom_field: { title: 'Guardar Campo', badge: 'Flow Action', color: '#64748b', icon: 'sliders', category: 'Flow Action' },
+  end_connection: { title: 'Finalizar Flujo', badge: 'Flow Action', color: '#ef4444', icon: 'xCircle', category: 'Flow Action' },
+};
+
+function createDefaultNode(type: BotNodeType): BotNodeItem {
+  const id = `node_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  switch (type) {
+    case 'bot_says':
+      return { id, type, label: 'Respuesta del Bot', text: 'Hola {{nombre}}, ¿en qué podemos ayudarte hoy?' };
+    case 'customer_says':
+      return { id, type, label: 'Entrada del Cliente', variable: 'respuesta_cliente', placeholder: 'Esperar respuesta...' };
+    case 'interactive_buttons':
+      return {
+        id,
+        type,
+        label: 'Botones de Respuesta',
+        header_text: 'Atención Rápida',
+        text: 'Hola {{nombre}}, selecciona cómo podemos ayudarte:',
+        footer_text: 'Toca un botón para continuar',
+        variable: 'boton_seleccionado',
+        buttons: [
+          { id: 'btn_ventas', title: 'Ventas y Precios' },
+          { id: 'btn_soporte', title: 'Soporte Técnico' },
+          { id: 'btn_asesor', title: 'Hablar con Asesor' },
+        ],
+      };
+    case 'interactive_list':
+      return {
+        id,
+        type,
+        label: 'Lista Interactiva',
+        header_text: 'Catálogo de Servicios',
+        text: 'Abre la lista para elegir una opción:',
+        footer_text: 'Selecciona 1 opción',
+        list_button_label: 'Ver opciones',
+        variable: 'opcion_lista',
+        buttons: [
+          { id: 'row_1', title: 'Plan Emprendedor', description: 'Ideal para iniciar con WhatsApp CRM' },
+          { id: 'row_2', title: 'Plan Corporativo', description: 'Multi-agente + Bot + Pipeline' },
+          { id: 'row_3', title: 'Soporte Prioritario', description: 'Asistencia técnica directa' },
+        ],
+      };
+    case 'cta_url_button':
+      return {
+        id,
+        type,
+        label: 'Botón Enlace CTA',
+        header_text: 'Acceso Directo',
+        text: 'Puedes revisar nuestro catálogo o realizar tu pago aquí:',
+        footer_text: 'Enlace seguro',
+        cta_label: 'Abrir Catálogo',
+        cta_url: 'https://tuempresa.com/catalogo',
+      };
+    case 'send_media':
+      return {
+        id,
+        type,
+        label: 'Enviar Multimedia',
+        media_type: 'image',
+        media_url: '',
+        media_filename: 'catalogo.pdf',
+        text: 'Te compartimos este archivo adjunto.',
+      };
+    case 'octuvia_template':
+      return {
+        id,
+        type,
+        label: 'Plantilla Octuvia',
+        template_name: 'bienvenida_crm',
+        template_lang: 'es',
+        template_params: ['{{nombre}}'],
+      };
+    case 'octuvia_flow':
+      return {
+        id,
+        type,
+        label: 'WhatsApp Flow',
+        text: 'Completa este formulario rápido sin salir de WhatsApp:',
+        flow_id: '',
+        flow_cta: 'Completar datos',
+        flow_screen: 'WELCOME',
+      };
+    case 'send_location':
+      return {
+        id,
+        type,
+        label: 'Enviar Ubicación',
+        location_name: 'Oficina Principal',
+        location_address: 'Av. Principal 123',
+        location_lat: '-12.0464',
+        location_lng: '-77.0428',
+      };
+    case 'octuvia_webhook':
+      return {
+        id,
+        type,
+        label: 'Webhook Externo',
+        webhook_method: 'POST',
+        webhook_url: 'https://api.tudominio.com/webhook',
+      };
+    case 'menu_options':
+      return {
+        id,
+        type,
+        label: 'Menú Interactivo',
+        text: 'Elige una opción escribiendo el número:',
+        variable: 'opcion_menu',
+        options: ['Ventas y Cotizaciones', 'Soporte Técnico', 'Hablar con un Asesor'],
+      };
+    case 'decision_box':
+      return { id, type, label: 'Evaluar Respuesta', variable: 'respuesta_cliente', condition: 'contains', value: 'soporte' };
+    case 'create_ticket':
+      return { id, type, label: 'Crear Ticket', ticket_category: 'Soporte', ticket_priority: 'medium', ticket_subject: 'Ticket automático desde Bot' };
+    case 'assign_agent':
+      return { id, type, label: 'Derivar a Humano', text: 'Te estoy conectando con un asesor humano.', pause_bot: true, assigned_user_id: null };
+    case 'add_tag':
+      return { id, type, label: 'Etiquetar Lead', tag_name: 'Seguimiento' };
+    case 'move_pipeline':
+      return { id, type, label: 'Crear/Mover Lead', stage_slug: 'in_discussion', deal_amount: 0 };
+    case 'custom_field':
+      return { id, type, label: 'Guardar Dato', field_name: 'interes', variable: 'respuesta_cliente' };
+    case 'end_connection':
+      return { id, type, label: 'Cerrar Flujo', text: 'Gracias por comunicarte con nosotros.', trigger_survey: true };
+  }
+}
+
+function renderInsertMenuHtml(afterIndex: number): string {
+  const categories: Array<'Flow' | 'Octuvia & Interactivos' | 'Action' | 'Flow Action'> = [
+    'Octuvia & Interactivos',
+    'Flow',
+    'Action',
+    'Flow Action',
+  ];
+  return `
+    <div class="bot-insert-popover" data-after-index="${afterIndex}">
+      ${categories
+        .map((cat) => {
+          const items = (Object.keys(NODE_META) as BotNodeType[]).filter((k) => NODE_META[k].category === cat);
+          return `
+            <div class="bot-insert-group">
+              <div class="bot-insert-group-title">${cat}</div>
+              ${items
+                .map((t) => {
+                  const meta = NODE_META[t];
+                  return `
+                    <button type="button" class="bot-insert-option js-bot-add-node" data-node-type="${t}" data-after-index="${afterIndex}">
+                      <span class="bot-insert-icon" style="color:${meta.color};">${svgIcon(meta.icon, 14)}</span>
+                      <span>${meta.title}</span>
+                    </button>
+                  `;
+                })
+                .join('')}
+            </div>
+          `;
+        })
+        .join('')}
+    </div>
+  `;
+}
+
+function summarizeNode(node: BotNodeItem): string {
+  if (node.type === 'bot_says') return node.text || 'Sin texto configurado';
+  if (node.type === 'customer_says') return `Guarda respuesta en {{${node.variable || 'entrada'}}}`;
+  if (node.type === 'interactive_buttons') {
+    const names = (node.buttons || []).map((b) => `[${b.title}]`).join(' ');
+    return `${node.text || 'Botones interactivos'}\n${names || 'Sin botones'}`;
+  }
+  if (node.type === 'interactive_list') {
+    return `${node.text || 'Lista desplegable'} • Botón: "${node.list_button_label || 'Ver opciones'}" (${(node.buttons || []).length} ítems)`;
+  }
+  if (node.type === 'cta_url_button') return `${node.cta_label || 'Abrir enlace'} → ${node.cta_url || 'Sin URL'}`;
+  if (node.type === 'send_media') return `Media ${(node.media_type || 'image').toUpperCase()}: ${node.media_filename || node.media_url || 'Sin URL'}`;
+  if (node.type === 'octuvia_template') return `Plantilla "${node.template_name || 'sin_nombre'}" (${node.template_lang || 'es'})`;
+  if (node.type === 'octuvia_flow') return `Flow ID: ${node.flow_id || 'Sin definir'} • CTA: ${node.flow_cta || 'Abrir'}`;
+  if (node.type === 'send_location') return `${node.location_name || 'Ubicación'} (${node.location_lat || '0'}, ${node.location_lng || '0'})`;
+  if (node.type === 'octuvia_webhook') return `${node.webhook_method || 'POST'} ${node.webhook_url || 'Sin URL'}`;
+  if (node.type === 'menu_options') return `${node.text || 'Opciones'} (${(node.options || []).length} opciones)`;
+  if (node.type === 'decision_box') return `Si {{${node.variable || 'entrada'}}} ${node.condition || 'contains'} "${node.value || ''}"`;
+  if (node.type === 'create_ticket') return `Ticket [${node.ticket_priority || 'medium'}] • ${node.ticket_subject || 'Soporte'}`;
+  if (node.type === 'assign_agent') return node.pause_bot !== false ? 'Asigna a asesor y pausa Bot' : 'Asigna a asesor';
+  if (node.type === 'add_tag') return `Etiqueta: ${node.tag_name || 'Sin definir'}`;
+  if (node.type === 'move_pipeline') return `Etapa CRM: ${node.stage_slug || 'new'}`;
+  if (node.type === 'custom_field') return `Campo "${node.field_name || ''}" ← {{${node.variable || ''}}}`;
+  if (node.type === 'end_connection') return node.trigger_survey ? 'Finaliza y envía encuesta' : 'Finaliza conversación';
+  return '';
+}
+
+export function renderBotBuilderModuleHtml(
+  botState: BotBuilderState,
+  users: UserItem[],
+  tags: CrmTagItem[],
+  canEdit: boolean
+): string {
+  const selectedFlow =
+    botState.flows.find((f) => f.id === botState.selectedFlowId) || botState.flows[0] || null;
+  const nodes = selectedFlow ? parseNodes(selectedFlow.nodes_json) : [];
+  const keywords = selectedFlow ? parseKeywords(selectedFlow.trigger_keywords) : [];
+  const selectedNode = nodes.find((n) => n.id === botState.selectedNodeId) || null;
+
+  const flowsPopoverHtml = botState.flowsDrawerOpen
+    ? `
+      <div class="bot-flows-card-backdrop js-bot-close-flows-drawer"></div>
+      <div class="bot-flows-card-drawer" role="dialog" aria-label="Flujos de Bot">
+        <div class="bot-flows-card-header">
+          <div style="display:flex;align-items:center;gap:0.5rem;">
+            <span class="bot-flows-card-icon">${svgIcon('bot', 17)}</span>
+            <div>
+              <strong style="font-size:0.94rem;display:block;">Flujos de Bot</strong>
+              <span class="text-muted" style="font-size:0.72rem;">${botState.flows.length} flujo${botState.flows.length === 1 ? '' : 's'} configurado${botState.flows.length === 1 ? '' : 's'}</span>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:0.4rem;">
+            ${
+              canEdit
+                ? `<button type="button" class="btn btn-primary btn-sm js-bot-create-flow" style="border-radius:999px;" title="Crear nuevo flujo">
+                    ${svgIcon('plus', 14)}
+                    <span>Nuevo</span>
+                  </button>`
+                : ''
+            }
+            <button type="button" class="btn-icon-circle js-bot-close-flows-drawer" aria-label="Cerrar">
+              ${svgIcon('close', 14)}
+            </button>
+          </div>
+        </div>
+        <div class="bot-flows-card-list">
+          ${
+            botState.flows.length === 0
+              ? `<div class="cx-empty-mini">Sin flujos creados aún.</div>`
+              : botState.flows
+                  .map((f) => {
+                    const isSel = selectedFlow?.id === f.id;
+                    const count = parseNodes(f.nodes_json).length;
+                    return `
+                      <button type="button" class="cx-sub-item ${isSel ? 'active' : ''} js-bot-select-flow" data-flow-id="${f.id}">
+                        <div class="cx-sub-item-top">
+                          <span class="cx-sub-item-title">${escapeHtml(f.name)}</span>
+                          <span class="cx-status-dot ${f.is_active ? 'is-on' : 'is-off'}" title="${f.is_active ? 'Activo' : 'Inactivo'}"></span>
+                        </div>
+                        <div class="cx-sub-item-meta">
+                          <span>${f.channel === 'all' ? 'Todos los canales' : f.channel}</span>
+                          <span>${count} pasos</span>
+                        </div>
+                      </button>
+                    `;
+                  })
+                  .join('')
+          }
+        </div>
+      </div>
+    `
+    : '';
+
+  return `
+    <div class="cx-module-shell bot-builder-shell bot-builder-fullwidth">
+      <!-- Área Principal del Builder (100% Ancho, con Card Abrible de Flujos) -->
+      <section class="bot-canvas-workspace">
+        ${
+          !selectedFlow
+            ? `<div class="cx-empty-state">
+                ${svgIcon('bot', 36)}
+                <h3>Crea tu primer flujo de Chatbot CRM</h3>
+                <p>Automatiza respuestas en WhatsApp, Facebook e Instagram, crea tickets y mueve leads en tu pipeline.</p>
+                ${
+                  canEdit
+                    ? `<button type="button" class="btn btn-primary js-bot-create-flow" style="margin-top:0.5rem;border-radius:999px;">
+                        ${svgIcon('plus', 15)}
+                        <span>Crear Primer Flujo</span>
+                       </button>`
+                    : ''
+                }
+               </div>`
+            : `
+          <!-- Cabecera del Flujo (Card Abrible de Flujos + Título + Pestañas M3 Builder | Script + Controles) -->
+          <div class="bot-top-bar">
+            <div class="bot-top-bar-left" style="position:relative;">
+              <button
+                type="button"
+                class="bot-flows-trigger-btn ${botState.flowsDrawerOpen ? 'open' : ''} js-bot-toggle-flows-drawer"
+                title="Abrir lista de flujos de Bot"
+              >
+                <span class="bot-flows-trigger-icon">${svgIcon('bot', 16)}</span>
+                <span>Flujos</span>
+                <span class="bot-flows-trigger-count">${botState.flows.length}</span>
+                ${svgIcon('chevronDown', 14)}
+              </button>
+              ${flowsPopoverHtml}
+
+              <input
+                type="text"
+                id="bot-flow-name-input"
+                class="form-control bot-flow-title-input"
+                value="${escapeHtml(selectedFlow.name)}"
+                ${canEdit ? '' : 'disabled'}
+              />
+              <div class="tabs-bar cx-tabs-compact" role="tablist">
+                <button type="button" role="tab" aria-selected="${botState.activeView === 'builder'}" class="tab-btn ${botState.activeView === 'builder' ? 'active' : ''} js-bot-switch-view" data-view="builder">
+                  ${svgIcon('gitBranch', 14)}
+                  <span>Builder</span>
+                </button>
+                <button type="button" role="tab" aria-selected="${botState.activeView === 'script'}" class="tab-btn ${botState.activeView === 'script' ? 'active' : ''} js-bot-switch-view" data-view="script">
+                  ${svgIcon('code', 14)}
+                  <span>Script</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="bot-top-bar-right">
+              <label class="bot-active-toggle" title="Activar o desactivar ejecución automática">
+                <input type="checkbox" id="bot-flow-active-toggle" ${selectedFlow.is_active ? 'checked' : ''} ${canEdit ? '' : 'disabled'} />
+                <span>${selectedFlow.is_active ? 'Bot Activo' : 'Borrador'}</span>
+              </label>
+
+              <button type="button" class="btn btn-secondary btn-sm js-bot-toggle-sim">
+                ${svgIcon('play', 14)}
+                <span>Simulador</span>
+              </button>
+
+              ${
+                canEdit
+                  ? `<button type="button" class="btn btn-primary btn-sm js-bot-save-flow">
+                      ${svgIcon('save', 14)}
+                      <span>Guardar</span>
+                    </button>
+                    <button type="button" class="btn btn-danger btn-sm js-bot-delete-flow" title="Eliminar flujo">
+                      ${svgIcon('trash', 14)}
+                    </button>`
+                  : ''
+              }
+            </div>
+          </div>
+
+          <!-- Barra de Disparador / Canal (Campos M3) -->
+          <div class="bot-trigger-bar">
+            <div class="form-group bot-trigger-field">
+              <label class="form-label">Canal</label>
+              <select id="bot-flow-channel" class="form-select" ${canEdit ? '' : 'disabled'}>
+                <option value="all" ${selectedFlow.channel === 'all' ? 'selected' : ''}>Todos (WA / FB / IG)</option>
+                <option value="whatsapp" ${selectedFlow.channel === 'whatsapp' ? 'selected' : ''}>WhatsApp</option>
+                <option value="facebook" ${selectedFlow.channel === 'facebook' ? 'selected' : ''}>Facebook Messenger</option>
+                <option value="instagram" ${selectedFlow.channel === 'instagram' ? 'selected' : ''}>Instagram Direct</option>
+              </select>
+            </div>
+            <div class="form-group bot-trigger-field">
+              <label class="form-label">Disparador</label>
+              <select id="bot-flow-trigger" class="form-select" ${canEdit ? '' : 'disabled'}>
+                <option value="keyword" ${selectedFlow.trigger_type === 'keyword' ? 'selected' : ''}>Palabras clave</option>
+                <option value="first_message" ${selectedFlow.trigger_type === 'first_message' ? 'selected' : ''}>Primer mensaje del cliente</option>
+                <option value="always" ${selectedFlow.trigger_type === 'always' ? 'selected' : ''}>Cualquier mensaje entrante</option>
+              </select>
+            </div>
+            <div class="form-group bot-trigger-field" style="flex:1;min-width:200px;">
+              <label class="form-label">Palabras clave (separadas por coma)</label>
+              <input
+                type="text"
+                id="bot-flow-keywords"
+                class="form-control"
+                value="${escapeHtml(keywords.join(', '))}"
+                placeholder="hola, precio, soporte, catalogo"
+                ${canEdit ? '' : 'disabled'}
+              />
+            </div>
+          </div>
+
+          <!-- Cuerpo: Canvas punteado o Script JSON + Inspector -->
+          <div class="bot-workspace-body">
+            ${
+              botState.activeView === 'script'
+                ? `
+                <div class="bot-script-editor-wrap">
+                  <textarea id="bot-script-json-editor" class="bot-script-textarea" ${canEdit ? '' : 'disabled'}>${escapeHtml(
+                    JSON.stringify(nodes, null, 2)
+                  )}</textarea>
+                  ${
+                    canEdit
+                      ? `<div style="display:flex;justify-content:flex-end;margin-top:0.65rem;">
+                          <button type="button" class="btn btn-primary btn-sm js-bot-apply-script">
+                            ${svgIcon('check', 14)}
+                            <span>Aplicar Script al Builder</span>
+                          </button>
+                         </div>`
+                      : ''
+                  }
+                </div>
+                `
+                : `
+                <div class="bot-dotted-canvas">
+                  <div class="bot-flow-chain">
+                    <!-- Nodo Inicio (Bandera Verde) -->
+                    <div class="bot-start-flag" title="Inicio del flujo">
+                      ${svgIcon('flag', 18)}
+                    </div>
+                    <div class="bot-connector-line"></div>
+                    <div class="bot-insert-anchor">
+                      <button type="button" class="bot-plus-btn js-bot-open-insert" data-after-index="-1" title="Insertar paso al inicio">
+                        ${svgIcon('plus', 15)}
+                      </button>
+                      ${botState.insertMenuAfterIndex === -1 ? renderInsertMenuHtml(-1) : ''}
+                    </div>
+
+                    ${nodes
+                      .map((node, idx) => {
+                        const meta = NODE_META[node.type] || NODE_META.bot_says;
+                        const isSelected = botState.selectedNodeId === node.id;
+                        return `
+                          <div class="bot-connector-line"></div>
+                          <div class="bot-node-card ${isSelected ? 'selected' : ''} js-bot-select-node" data-node-id="${escapeHtml(node.id)}">
+                            <div class="bot-node-stripe" style="background:${meta.color};">
+                              <span>Paso ${idx + 1}</span>
+                            </div>
+                            <div class="bot-node-content">
+                              <div class="bot-node-header">
+                                <span class="bot-node-icon" style="background:${meta.color}18;color:${meta.color};">
+                                  ${svgIcon(meta.icon, 15)}
+                                </span>
+                                <strong>${escapeHtml(node.label || meta.title)}</strong>
+                                <span class="bot-node-type-badge">${meta.title}</span>
+                              </div>
+                              <p class="bot-node-summary">${escapeHtml(summarizeNode(node))}</p>
+                            </div>
+                            ${
+                              canEdit
+                                ? `<button type="button" class="bot-node-delete js-bot-remove-node" data-node-id="${escapeHtml(node.id)}" title="Eliminar paso">
+                                    ${svgIcon('trash', 13)}
+                                  </button>`
+                                : ''
+                            }
+                          </div>
+                          <div class="bot-connector-line"></div>
+                          <div class="bot-insert-anchor">
+                            <button type="button" class="bot-plus-btn js-bot-open-insert" data-after-index="${idx}" title="Agregar paso aquí">
+                              ${svgIcon('plus', 15)}
+                            </button>
+                            ${botState.insertMenuAfterIndex === idx ? renderInsertMenuHtml(idx) : ''}
+                          </div>
+                        `;
+                      })
+                      .join('')}
+                  </div>
+                </div>
+                `
+            }
+
+            <!-- Inspector de Propiedades o Simulador -->
+            ${
+              botState.simulatorOpen
+                ? `
+                <aside class="bot-side-inspector">
+                  <div class="bot-inspector-header">
+                    <strong>${svgIcon('play', 15)} Simulador en Vivo</strong>
+                    <button type="button" class="btn btn-secondary btn-sm js-bot-toggle-sim">${svgIcon('close', 14)}</button>
+                  </div>
+                  <div class="bot-sim-thread">
+                    ${
+                      botState.simulatorTranscript.length === 0
+                        ? `<div class="cx-empty-mini">Escribe un mensaje de prueba (ej. "hola") para probar los botones, listas y acciones de Octuvia.</div>`
+                        : botState.simulatorTranscript
+                            .map(
+                              (item) => `
+                            <div class="bot-sim-bubble is-${item.sender}">
+                              <div class="bot-sim-sender">${item.sender === 'customer' ? 'Cliente' : item.sender === 'bot' ? 'Bot CRM' : 'Evento Sistema'}</div>
+                              ${item.header ? `<div class="bot-sim-header">${escapeHtml(item.header)}</div>` : ''}
+                              ${
+                                item.template
+                                  ? `<div class="bot-sim-chip">${svgIcon('fileText', 12)} Plantilla: <strong>${escapeHtml(item.template.name)}</strong> (${escapeHtml(item.template.lang)})</div>`
+                                  : ''
+                              }
+                              ${
+                                item.media
+                                  ? `<div class="bot-sim-chip">${svgIcon('image', 12)} ${escapeHtml(item.media.type.toUpperCase())}: ${escapeHtml(item.media.filename || item.media.url || 'Archivo')}</div>`
+                                  : ''
+                              }
+                              ${
+                                item.location
+                                  ? `<div class="bot-sim-chip">${svgIcon('mapPin', 12)} <strong>${escapeHtml(item.location.name)}</strong> (${escapeHtml(item.location.lat || '0')}, ${escapeHtml(item.location.lng || '0')})</div>`
+                                  : ''
+                              }
+                              ${item.text ? `<div>${escapeHtml(item.text).replace(/\n/g, '<br/>')}</div>` : ''}
+                              ${item.footer ? `<div class="bot-sim-footer">${escapeHtml(item.footer)}</div>` : ''}
+                              ${
+                                item.cta
+                                  ? `<a href="${escapeHtml(item.cta.url)}" target="_blank" rel="noopener noreferrer" class="bot-sim-cta-btn">${svgIcon('externalLink', 13)} ${escapeHtml(item.cta.label)}</a>`
+                                  : ''
+                              }
+                              ${
+                                item.flow
+                                  ? `<button type="button" class="bot-sim-action-btn js-bot-sim-click-opt" data-opt-value="${escapeHtml(item.flow.cta)}">${svgIcon('layout', 13)} ${escapeHtml(item.flow.cta)} (Flow)</button>`
+                                  : ''
+                              }
+                              ${
+                                item.buttons && item.buttons.length > 0
+                                  ? `
+                                  <div class="bot-sim-buttons-wrap">
+                                    ${item.listLabel ? `<div class="bot-sim-list-heading">${svgIcon('listChecks', 12)} ${escapeHtml(item.listLabel)}</div>` : ''}
+                                    ${item.buttons
+                                      .map(
+                                        (b) => `
+                                        <button type="button" class="bot-sim-action-btn js-bot-sim-click-opt" data-opt-value="${escapeHtml(b.title)}">
+                                          <span>${escapeHtml(b.title)}</span>
+                                          ${b.description ? `<small>${escapeHtml(b.description)}</small>` : ''}
+                                        </button>
+                                      `
+                                      )
+                                      .join('')}
+                                  </div>
+                                  `
+                                  : ''
+                              }
+                            </div>
+                          `
+                            )
+                            .join('')
+                    }
+                  </div>
+                  <form id="bot-sim-form" class="bot-sim-form">
+                    <input type="text" id="bot-sim-input" class="form-control" placeholder="Simular mensaje del cliente..." value="${escapeHtml(botState.simulatorInput)}" />
+                    <button type="submit" class="btn btn-primary btn-sm">${svgIcon('send', 14)}</button>
+                  </form>
+                  <button type="button" class="btn btn-secondary btn-sm js-bot-sim-reset" style="width:100%;margin-top:0.45rem;">
+                    ${svgIcon('refresh', 13)} Reiniciar simulación
+                  </button>
+                </aside>
+                `
+                : selectedNode
+                ? (() => {
+                    const meta = NODE_META[selectedNode.type] || { title: selectedNode.type, icon: 'bot' as IconName, color: '#6366f1', category: 'Flow' };
+                    const hasTextProp =
+                      selectedNode.type === 'bot_says' ||
+                      selectedNode.type === 'interactive_buttons' ||
+                      selectedNode.type === 'interactive_list' ||
+                      selectedNode.type === 'cta_url_button' ||
+                      selectedNode.type === 'send_media' ||
+                      selectedNode.type === 'octuvia_flow' ||
+                      selectedNode.type === 'menu_options' ||
+                      selectedNode.type === 'assign_agent' ||
+                      selectedNode.type === 'end_connection';
+
+                    return `
+                <aside class="bot-side-inspector bot-side-inspector-m3">
+                  <div class="bot-inspector-header bot-inspector-m3-header">
+                    <div style="display:flex;align-items:center;gap:0.65rem;min-width:0;">
+                      <span class="bot-inspector-type-badge" style="background:color-mix(in srgb, ${meta.color} 16%, transparent);color:${meta.color};">
+                        ${svgIcon(meta.icon, 18)}
+                      </span>
+                      <div style="min-width:0;">
+                        <strong style="font-size:0.95rem;display:block;line-height:1.2;">Propiedades del Paso</strong>
+                        <span class="text-muted" style="font-size:0.73rem;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${meta.title}</span>
+                      </div>
+                    </div>
+                    <button type="button" class="btn-icon-circle js-bot-close-inspector" aria-label="Cerrar propiedades">${svgIcon('close', 15)}</button>
+                  </div>
+
+                  <div class="bot-inspector-body bot-inspector-m3-body" data-editing-node="${escapeHtml(selectedNode.id)}">
+                    <!-- Vista Previa Gráfica en Vivo (Cómo lo verá el cliente) -->
+                    <div class="bot-live-preview-card">
+                      <div class="bot-live-preview-eyebrow">
+                        ${svgIcon('eye', 12)}
+                        <span>Vista previa del mensaje</span>
+                      </div>
+                      <div class="bot-live-preview-bubble" id="bot-live-preview-bubble">
+                        ${selectedNode.header_text ? `<div class="bot-preview-hdr">${escapeHtml(selectedNode.header_text)}</div>` : ''}
+                        <div class="bot-preview-txt">${escapeHtml(selectedNode.text || summarizeNode(selectedNode))}</div>
+                        ${selectedNode.footer_text ? `<div class="bot-preview-ftr">${escapeHtml(selectedNode.footer_text)}</div>` : ''}
+                        ${
+                          selectedNode.type === 'cta_url_button'
+                            ? `<div class="bot-preview-cta">${svgIcon('externalLink', 12)} ${escapeHtml(selectedNode.cta_label || 'Abrir enlace')}</div>`
+                            : ''
+                        }
+                        ${
+                          selectedNode.type === 'interactive_buttons' && (selectedNode.buttons || []).length > 0
+                            ? `<div class="bot-preview-btns">${(selectedNode.buttons || []).map((b) => `<span>${escapeHtml(b.title)}</span>`).join('')}</div>`
+                            : ''
+                        }
+                      </div>
+                    </div>
+
+                    <div class="m3-prop-card">
+                      <label class="m3-field-card-label">
+                        ${svgIcon('tag', 13)}
+                        <span>Etiqueta del paso</span>
+                      </label>
+                      <input type="text" class="form-control js-node-prop" data-prop="label" value="${escapeHtml(selectedNode.label || '')}" placeholder="Ej. Bienvenida Inicial" ${canEdit ? '' : 'disabled'} />
+                    </div>
+
+                    ${
+                      hasTextProp
+                        ? `
+                        <div class="m3-prop-card">
+                          <label class="m3-field-card-label">
+                            ${svgIcon('messageSquare', 13)}
+                            <span>${selectedNode.type === 'send_media' ? 'Texto / Pie de foto (Caption)' : 'Mensaje del Bot'}</span>
+                          </label>
+                          <textarea rows="4" class="form-control js-node-prop" id="bot-node-text-area" data-prop="text" placeholder="Escribe lo que responderá el bot..." ${canEdit ? '' : 'disabled'}>${escapeHtml(selectedNode.text || '')}</textarea>
+                          ${
+                            canEdit
+                              ? `<div class="bot-var-chips-bar">
+                                  <span class="text-muted" style="font-size:0.69rem;font-weight:700;">Insertar variable:</span>
+                                  <button type="button" class="bot-var-chip js-bot-insert-var" data-var="{{nombre}}">+ Nombre</button>
+                                  <button type="button" class="bot-var-chip js-bot-insert-var" data-var="{{telefono}}">+ Teléfono</button>
+                                  <button type="button" class="bot-var-chip js-bot-insert-var" data-var="{{empresa}}">+ Empresa</button>
+                                  <button type="button" class="bot-var-chip js-bot-insert-var" data-var="{{opcion_menu}}">+ Opción</button>
+                                 </div>`
+                              : ''
+                          }
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'interactive_buttons' ||
+                      selectedNode.type === 'interactive_list' ||
+                      selectedNode.type === 'cta_url_button'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Encabezado (Opcional)</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="header_text" value="${escapeHtml(selectedNode.header_text || '')}" placeholder="Ej. Menú Principal" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">Pie de página (Opcional)</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="footer_text" value="${escapeHtml(selectedNode.footer_text || '')}" placeholder="Ej. Toca una opción" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'interactive_buttons' || selectedNode.type === 'interactive_list'
+                        ? `
+                        ${
+                          selectedNode.type === 'interactive_list'
+                            ? `<div class="form-group">
+                                <label class="form-label">Texto del Botón de Lista (máx. 20 car.)</label>
+                                <input type="text" class="form-control js-node-prop" data-prop="list_button_label" maxlength="20" value="${escapeHtml(selectedNode.list_button_label || 'Ver opciones')}" ${canEdit ? '' : 'disabled'} />
+                               </div>`
+                            : ''
+                        }
+                        <div class="form-group">
+                          <label class="form-label">Guardar clic en variable</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="variable" value="${escapeHtml(selectedNode.variable || 'boton_seleccionado')}" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        <div class="form-group">
+                          <div style="display:flex;align-items:center;justify-content:space-between;">
+                            <label class="form-label">${selectedNode.type === 'interactive_buttons' ? 'Botones (máx. 3)' : 'Opciones de Lista (máx. 10)'}</label>
+                            ${
+                              canEdit && (selectedNode.buttons || []).length < (selectedNode.type === 'interactive_buttons' ? 3 : 10)
+                                ? `<button type="button" class="btn btn-secondary btn-sm js-bot-add-button-opt">${svgIcon('plus', 12)} Añadir</button>`
+                                : ''
+                            }
+                          </div>
+                          <div style="display:flex;flex-direction:column;gap:0.45rem;margin-top:0.25rem;">
+                            ${(selectedNode.buttons || [])
+                              .map(
+                                (b, idx) => `
+                                <div class="bot-btn-option-row">
+                                  <input type="text" class="form-control js-bot-btn-title" data-btn-idx="${idx}" maxlength="${selectedNode.type === 'interactive_buttons' ? 20 : 24}" value="${escapeHtml(b.title)}" placeholder="Título del botón" ${canEdit ? '' : 'disabled'} />
+                                  ${
+                                    selectedNode.type === 'interactive_list'
+                                      ? `<input type="text" class="form-control js-bot-btn-desc" data-btn-idx="${idx}" maxlength="72" value="${escapeHtml(b.description || '')}" placeholder="Descripción breve (opcional)" ${canEdit ? '' : 'disabled'} />`
+                                      : ''
+                                  }
+                                  ${
+                                    canEdit
+                                      ? `<button type="button" class="btn btn-danger btn-sm js-bot-del-button-opt" data-btn-idx="${idx}" title="Quitar">${svgIcon('trash', 12)}</button>`
+                                      : ''
+                                  }
+                                </div>
+                              `
+                              )
+                              .join('')}
+                          </div>
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'cta_url_button'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Texto del Botón CTA</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="cta_label" value="${escapeHtml(selectedNode.cta_label || 'Abrir enlace')}" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">URL de destino</label>
+                          <input type="url" class="form-control js-node-prop" data-prop="cta_url" value="${escapeHtml(selectedNode.cta_url || '')}" placeholder="https://..." ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'send_media'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Tipo de Multimedia</label>
+                          <select class="form-select js-node-prop" data-prop="media_type" ${canEdit ? '' : 'disabled'}>
+                            <option value="image" ${selectedNode.media_type === 'image' ? 'selected' : ''}>Imagen</option>
+                            <option value="video" ${selectedNode.media_type === 'video' ? 'selected' : ''}>Video</option>
+                            <option value="audio" ${selectedNode.media_type === 'audio' ? 'selected' : ''}>Audio</option>
+                            <option value="document" ${selectedNode.media_type === 'document' ? 'selected' : ''}>Documento (PDF/Doc)</option>
+                          </select>
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">URL Pública del Archivo</label>
+                          <input type="url" class="form-control js-node-prop" data-prop="media_url" value="${escapeHtml(selectedNode.media_url || '')}" placeholder="https://..." ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">Nombre del archivo (Documentos)</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="media_filename" value="${escapeHtml(selectedNode.media_filename || '')}" placeholder="catalogo.pdf" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'octuvia_template'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Nombre de Plantilla Octuvia / Meta</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="template_name" value="${escapeHtml(selectedNode.template_name || '')}" placeholder="ej. bienvenida_crm" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">Código de Idioma</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="template_lang" value="${escapeHtml(selectedNode.template_lang || 'es')}" placeholder="es, es_PE, en_US" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">Variables de cuerpo (una por línea)</label>
+                          <textarea rows="3" class="form-control js-node-prop-lines" data-prop="template_params" ${canEdit ? '' : 'disabled'}>${escapeHtml((selectedNode.template_params || []).join('\n'))}</textarea>
+                        </div>
+                        <button type="button" class="btn btn-secondary btn-sm js-bot-load-octuvia-templates" style="width:100%;">
+                          ${svgIcon('refresh', 13)} Consultar Plantillas de Octuvia
+                        </button>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'octuvia_flow'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">ID del Flow (Octuvia / Meta)</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="flow_id" value="${escapeHtml(selectedNode.flow_id || '')}" placeholder="1234567890" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">Texto del botón CTA del Flow</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="flow_cta" value="${escapeHtml(selectedNode.flow_cta || 'Abrir formulario')}" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">Pantalla inicial (Screen ID)</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="flow_screen" value="${escapeHtml(selectedNode.flow_screen || 'WELCOME')}" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'send_location'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Nombre del lugar</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="location_name" value="${escapeHtml(selectedNode.location_name || '')}" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">Dirección</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="location_address" value="${escapeHtml(selectedNode.location_address || '')}" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.5rem;">
+                          <div class="form-group">
+                            <label class="form-label">Latitud</label>
+                            <input type="text" class="form-control js-node-prop" data-prop="location_lat" value="${escapeHtml(selectedNode.location_lat || '')}" ${canEdit ? '' : 'disabled'} />
+                          </div>
+                          <div class="form-group">
+                            <label class="form-label">Longitud</label>
+                            <input type="text" class="form-control js-node-prop" data-prop="location_lng" value="${escapeHtml(selectedNode.location_lng || '')}" ${canEdit ? '' : 'disabled'} />
+                          </div>
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'octuvia_webhook'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Método HTTP</label>
+                          <select class="form-select js-node-prop" data-prop="webhook_method" ${canEdit ? '' : 'disabled'}>
+                            <option value="POST" ${selectedNode.webhook_method !== 'GET' ? 'selected' : ''}>POST (JSON con variables)</option>
+                            <option value="GET" ${selectedNode.webhook_method === 'GET' ? 'selected' : ''}>GET</option>
+                          </select>
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">URL del Webhook / Endpoint</label>
+                          <input type="url" class="form-control js-node-prop" data-prop="webhook_url" value="${escapeHtml(selectedNode.webhook_url || '')}" placeholder="https://..." ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'customer_says' || selectedNode.type === 'menu_options' || selectedNode.type === 'custom_field'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Guardar respuesta en variable</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="variable" value="${escapeHtml(selectedNode.variable || '')}" placeholder="ej: motivo_consulta" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'menu_options'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Opciones (una por línea)</label>
+                          <textarea rows="4" class="form-control js-node-prop-lines" data-prop="options" ${canEdit ? '' : 'disabled'}>${escapeHtml((selectedNode.options || []).join('\n'))}</textarea>
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'decision_box'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Variable a evaluar</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="variable" value="${escapeHtml(selectedNode.variable || 'last_customer_message')}" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">Condición</label>
+                          <select class="form-select js-node-prop" data-prop="condition" ${canEdit ? '' : 'disabled'}>
+                            <option value="contains" ${selectedNode.condition === 'contains' ? 'selected' : ''}>Contiene</option>
+                            <option value="equals" ${selectedNode.condition === 'equals' ? 'selected' : ''}>Es igual a</option>
+                            <option value="starts_with" ${selectedNode.condition === 'starts_with' ? 'selected' : ''}>Empieza con</option>
+                            <option value="not_empty" ${selectedNode.condition === 'not_empty' ? 'selected' : ''}>No está vacío</option>
+                          </select>
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">Valor esperado</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="value" value="${escapeHtml(selectedNode.value || '')}" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'create_ticket'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Asunto del Ticket</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="ticket_subject" value="${escapeHtml(selectedNode.ticket_subject || '')}" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">Categoría</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="ticket_category" value="${escapeHtml(selectedNode.ticket_category || 'Soporte')}" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">Prioridad</label>
+                          <select class="form-select js-node-prop" data-prop="ticket_priority" ${canEdit ? '' : 'disabled'}>
+                            <option value="low" ${selectedNode.ticket_priority === 'low' ? 'selected' : ''}>Baja</option>
+                            <option value="medium" ${selectedNode.ticket_priority === 'medium' ? 'selected' : ''}>Media</option>
+                            <option value="high" ${selectedNode.ticket_priority === 'high' ? 'selected' : ''}>Alta</option>
+                            <option value="critical" ${selectedNode.ticket_priority === 'critical' ? 'selected' : ''}>Crítica</option>
+                          </select>
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'assign_agent'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Asignar a Asesor</label>
+                          <select class="form-select js-node-prop-num" data-prop="assigned_user_id" ${canEdit ? '' : 'disabled'}>
+                            <option value="">Sin asignar específico</option>
+                            ${users
+                              .map(
+                                (u) =>
+                                  `<option value="${u.id}" ${Number(selectedNode.assigned_user_id) === u.id ? 'selected' : ''}>${escapeHtml(u.full_name)}</option>`
+                              )
+                              .join('')}
+                          </select>
+                        </div>
+                        <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;margin-top:0.5rem;">
+                          <input type="checkbox" class="js-node-prop-bool" data-prop="pause_bot" ${selectedNode.pause_bot !== false ? 'checked' : ''} ${canEdit ? '' : 'disabled'} />
+                          <span>Pausar bot para atención humana</span>
+                        </label>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'add_tag'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Etiqueta</label>
+                          <select class="form-select js-node-prop" data-prop="tag_name" ${canEdit ? '' : 'disabled'}>
+                            ${tags.map((t) => `<option value="${escapeHtml(t.name)}" ${selectedNode.tag_name === t.name ? 'selected' : ''}>${escapeHtml(t.name)}</option>`).join('')}
+                          </select>
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'move_pipeline'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Etapa destino (slug)</label>
+                          <select class="form-select js-node-prop" data-prop="stage_slug" ${canEdit ? '' : 'disabled'}>
+                            <option value="new" ${selectedNode.stage_slug === 'new' ? 'selected' : ''}>Nuevo</option>
+                            <option value="in_discussion" ${selectedNode.stage_slug === 'in_discussion' ? 'selected' : ''}>En Conversación</option>
+                            <option value="qualified" ${selectedNode.stage_slug === 'qualified' ? 'selected' : ''}>Calificado</option>
+                            <option value="proposal_sent" ${selectedNode.stage_slug === 'proposal_sent' ? 'selected' : ''}>Propuesta Enviada</option>
+                            <option value="won" ${selectedNode.stage_slug === 'won' ? 'selected' : ''}>Ganado</option>
+                          </select>
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">Monto estimado</label>
+                          <input type="number" step="0.01" class="form-control js-node-prop-num" data-prop="deal_amount" value="${Number(selectedNode.deal_amount || 0)}" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'custom_field'
+                        ? `
+                        <div class="form-group">
+                          <label class="form-label">Nombre del campo en Contacto</label>
+                          <input type="text" class="form-control js-node-prop" data-prop="field_name" value="${escapeHtml(selectedNode.field_name || '')}" placeholder="ej: empresa, presupuesto" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'end_connection'
+                        ? `
+                        <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;margin-top:0.5rem;">
+                          <input type="checkbox" class="js-node-prop-bool" data-prop="trigger_survey" ${selectedNode.trigger_survey ? 'checked' : ''} ${canEdit ? '' : 'disabled'} />
+                          <span>Enviar encuesta CSAT/NPS al finalizar</span>
+                        </label>
+                        `
+                        : ''
+                    }
+                  </div>
+                </aside>
+                `;
+                  })()
+                : ''
+            }
+          </div>
+        `
+        }
+      </section>
+    </div>
+  `;
+}
+
+export function bindBotBuilderEvents(
+  botState: BotBuilderState,
+  apiFetch: <T>(url: string, opts?: RequestInit) => Promise<T>,
+  rerender: () => void,
+  reloadFlows: () => Promise<void>
+): void {
+  const getCurrentFlow = () =>
+    botState.flows.find((f) => f.id === botState.selectedFlowId) || botState.flows[0] || null;
+
+  document.querySelector('.js-bot-toggle-flows-drawer')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    botState.flowsDrawerOpen = !botState.flowsDrawerOpen;
+    rerender();
+  });
+
+  document.querySelectorAll('.js-bot-close-flows-drawer').forEach((el) => {
+    el.addEventListener('click', () => {
+      botState.flowsDrawerOpen = false;
+      rerender();
+    });
+  });
+
+  document.querySelectorAll('.js-bot-select-flow').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      botState.selectedFlowId = Number(btn.getAttribute('data-flow-id'));
+      botState.selectedNodeId = null;
+      botState.insertMenuAfterIndex = null;
+      botState.flowsDrawerOpen = false;
+      botState.simulatorMessages = [];
+      botState.simulatorTranscript = [];
+      rerender();
+    });
+  });
+
+  document.querySelectorAll('.js-bot-create-flow').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        const res = await apiFetch<{ flow: BotFlowItem }>('/api/bots', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: `Nuevo Bot ${botState.flows.length + 1}`,
+            channel: 'all',
+            trigger_type: 'keyword',
+            trigger_keywords: ['hola'],
+            is_active: false,
+            nodes_json: [createDefaultNode('bot_says')],
+          }),
+        });
+        botState.selectedFlowId = res.flow.id;
+        botState.flowsDrawerOpen = false;
+        await reloadFlows();
+        showSystemToast('Flujo creado', `Se creó "${res.flow.name}".`, 'success');
+      } catch (err) {
+        showSystemToast('Error', (err as Error).message, 'danger');
+      }
+    });
+  });
+
+  document.querySelectorAll('.js-bot-switch-view').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      botState.activeView = (btn.getAttribute('data-view') as 'builder' | 'script') || 'builder';
+      botState.insertMenuAfterIndex = null;
+      rerender();
+    });
+  });
+
+  document.querySelectorAll('.js-bot-open-insert').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const idx = Number(btn.getAttribute('data-after-index'));
+      botState.insertMenuAfterIndex = botState.insertMenuAfterIndex === idx ? null : idx;
+      rerender();
+    });
+  });
+
+  document.querySelectorAll('.js-bot-add-node').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const flow = getCurrentFlow();
+      if (!flow) return;
+      const type = btn.getAttribute('data-node-type') as BotNodeType;
+      const afterIdx = Number(btn.getAttribute('data-after-index'));
+      const nodes = [...parseNodes(flow.nodes_json)];
+      const newNode = createDefaultNode(type);
+      nodes.splice(afterIdx + 1, 0, newNode);
+      flow.nodes_json = nodes;
+      botState.selectedNodeId = newNode.id;
+      botState.insertMenuAfterIndex = null;
+      botState.simulatorOpen = false;
+      rerender();
+    });
+  });
+
+  document.querySelectorAll('.js-bot-select-node').forEach((card) => {
+    card.addEventListener('click', (e) => {
+      if ((e.target as HTMLElement).closest('.js-bot-remove-node')) return;
+      botState.selectedNodeId = card.getAttribute('data-node-id');
+      botState.simulatorOpen = false;
+      botState.insertMenuAfterIndex = null;
+      rerender();
+    });
+  });
+
+  document.querySelectorAll('.js-bot-remove-node').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const flow = getCurrentFlow();
+      if (!flow) return;
+      const nodeId = btn.getAttribute('data-node-id');
+      flow.nodes_json = parseNodes(flow.nodes_json).filter((n) => n.id !== nodeId);
+      if (botState.selectedNodeId === nodeId) botState.selectedNodeId = null;
+      rerender();
+    });
+  });
+
+  document.querySelector('.js-bot-close-inspector')?.addEventListener('click', () => {
+    botState.selectedNodeId = null;
+    rerender();
+  });
+
+  // Live updates of node properties
+  const updateSelectedNodeProp = (prop: string, val: any) => {
+    const flow = getCurrentFlow();
+    if (!flow || !botState.selectedNodeId) return;
+    const nodes = parseNodes(flow.nodes_json);
+    const target = nodes.find((n) => n.id === botState.selectedNodeId);
+    if (!target) return;
+    (target as any)[prop] = val;
+    flow.nodes_json = nodes;
+  };
+
+  document.querySelectorAll('.js-node-prop').forEach((el) => {
+    el.addEventListener('input', () => {
+      const prop = el.getAttribute('data-prop')!;
+      updateSelectedNodeProp(prop, (el as HTMLInputElement).value);
+    });
+  });
+
+  document.querySelectorAll('.js-node-prop-num').forEach((el) => {
+    el.addEventListener('change', () => {
+      const prop = el.getAttribute('data-prop')!;
+      const raw = (el as HTMLInputElement).value;
+      updateSelectedNodeProp(prop, raw === '' ? null : Number(raw));
+    });
+  });
+
+  document.querySelectorAll('.js-node-prop-bool').forEach((el) => {
+    el.addEventListener('change', () => {
+      const prop = el.getAttribute('data-prop')!;
+      updateSelectedNodeProp(prop, (el as HTMLInputElement).checked);
+    });
+  });
+
+  document.querySelectorAll('.js-node-prop-lines').forEach((el) => {
+    el.addEventListener('input', () => {
+      const prop = el.getAttribute('data-prop')!;
+      const lines = (el as HTMLTextAreaElement).value
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+      updateSelectedNodeProp(prop, lines);
+    });
+  });
+
+  // Chips de inserción rápida de variables ({{nombre}}, {{telefono}}, etc.) en Propiedades del Paso
+  document.querySelectorAll('.js-bot-insert-var').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const token = btn.getAttribute('data-var') || '';
+      const ta = document.getElementById('bot-node-text-area') as HTMLTextAreaElement | null;
+      if (!ta || !token) return;
+      const start = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? ta.value.length;
+      const nextVal = ta.value.slice(0, start) + token + ta.value.slice(end);
+      ta.value = nextVal;
+      ta.focus();
+      ta.setSelectionRange(start + token.length, start + token.length);
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  });
+
+  // Actualizar vista previa gráfica en vivo al editar propiedades del paso
+  document.querySelectorAll('.js-node-prop').forEach((el) => {
+    el.addEventListener('input', () => {
+      const prop = el.getAttribute('data-prop');
+      if (prop === 'text') {
+        const previewTxt = document.querySelector('#bot-live-preview-bubble .bot-preview-txt');
+        if (previewTxt) previewTxt.textContent = (el as HTMLTextAreaElement).value || 'Sin texto configurado';
+      }
+    });
+  });
+
+  // Edición de botones interactivos / ítems de lista Octuvia
+  document.querySelector('.js-bot-add-button-opt')?.addEventListener('click', () => {
+    const flow = getCurrentFlow();
+    if (!flow || !botState.selectedNodeId) return;
+    const nodes = parseNodes(flow.nodes_json);
+    const target = nodes.find((n) => n.id === botState.selectedNodeId);
+    if (!target) return;
+    const list = Array.isArray(target.buttons) ? [...target.buttons] : [];
+    const nextIdx = list.length + 1;
+    list.push({ id: `opt_${nextIdx}`, title: `Opción ${nextIdx}`, description: '' });
+    target.buttons = list;
+    flow.nodes_json = nodes;
+    rerender();
+  });
+
+  document.querySelectorAll('.js-bot-del-button-opt').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.getAttribute('data-btn-idx'));
+      const flow = getCurrentFlow();
+      if (!flow || !botState.selectedNodeId) return;
+      const nodes = parseNodes(flow.nodes_json);
+      const target = nodes.find((n) => n.id === botState.selectedNodeId);
+      if (!target || !Array.isArray(target.buttons)) return;
+      target.buttons = target.buttons.filter((_, i) => i !== idx);
+      flow.nodes_json = nodes;
+      rerender();
+    });
+  });
+
+  document.querySelectorAll('.js-bot-btn-title').forEach((el) => {
+    el.addEventListener('input', () => {
+      const idx = Number(el.getAttribute('data-btn-idx'));
+      const flow = getCurrentFlow();
+      if (!flow || !botState.selectedNodeId) return;
+      const nodes = parseNodes(flow.nodes_json);
+      const target = nodes.find((n) => n.id === botState.selectedNodeId);
+      if (!target || !Array.isArray(target.buttons) || !target.buttons[idx]) return;
+      target.buttons[idx].title = (el as HTMLInputElement).value;
+      flow.nodes_json = nodes;
+    });
+  });
+
+  document.querySelectorAll('.js-bot-btn-desc').forEach((el) => {
+    el.addEventListener('input', () => {
+      const idx = Number(el.getAttribute('data-btn-idx'));
+      const flow = getCurrentFlow();
+      if (!flow || !botState.selectedNodeId) return;
+      const nodes = parseNodes(flow.nodes_json);
+      const target = nodes.find((n) => n.id === botState.selectedNodeId);
+      if (!target || !Array.isArray(target.buttons) || !target.buttons[idx]) return;
+      target.buttons[idx].description = (el as HTMLInputElement).value;
+      flow.nodes_json = nodes;
+    });
+  });
+
+  // Consultar plantillas aprobadas desde Octuvia API
+  document.querySelector('.js-bot-load-octuvia-templates')?.addEventListener('click', async () => {
+    try {
+      const res = await apiFetch<any>('/api/octuvia/templates');
+      const items = Array.isArray(res?.data) ? res.data : Array.isArray(res?.templates) ? res.templates : [];
+      if (items.length === 0) {
+        showSystemToast('Octuvia Plantillas', 'No se encontraron plantillas aprobadas en tu cuenta Octuvia.', 'info');
+        return;
+      }
+      const names = items.map((t: any) => String(t.name || t.id)).filter(Boolean);
+      const picked = await showSystemFormModal({
+        title: 'Plantillas de Octuvia',
+        subtitle: 'Selecciona una plantilla aprobada de tu cuenta Octuvia',
+        icon: 'fileText',
+        confirmLabel: 'Usar plantilla',
+        fields: [
+          {
+            name: 'template_name',
+            label: 'Plantilla disponible',
+            type: 'select',
+            value: names[0],
+            required: true,
+            options: names.map((n: string) => ({ value: n, label: n })),
+          },
+        ],
+      });
+      if (picked?.template_name) {
+        updateSelectedNodeProp('template_name', picked.template_name);
+        rerender();
+        showSystemToast('Plantilla seleccionada', `Se configuró "${picked.template_name}".`, 'success');
+      }
+    } catch (err) {
+      showSystemToast('Octuvia API', (err as Error).message, 'warning');
+    }
+  });
+
+  document.querySelector('.js-bot-apply-script')?.addEventListener('click', () => {
+    const flow = getCurrentFlow();
+    const ta = document.getElementById('bot-script-json-editor') as HTMLTextAreaElement | null;
+    if (!flow || !ta) return;
+    try {
+      const parsed = JSON.parse(ta.value);
+      if (!Array.isArray(parsed)) throw new Error('El script debe ser un arreglo JSON de nodos.');
+      flow.nodes_json = parsed;
+      botState.activeView = 'builder';
+      showSystemToast('Script aplicado', 'El flujo visual fue actualizado desde el JSON.', 'success');
+      rerender();
+    } catch (err) {
+      showSystemToast('JSON inválido', (err as Error).message, 'danger');
+    }
+  });
+
+  document.querySelector('.js-bot-save-flow')?.addEventListener('click', async () => {
+    const flow = getCurrentFlow();
+    if (!flow) return;
+    const nameEl = document.getElementById('bot-flow-name-input') as HTMLInputElement | null;
+    const activeEl = document.getElementById('bot-flow-active-toggle') as HTMLInputElement | null;
+    const channelEl = document.getElementById('bot-flow-channel') as HTMLSelectElement | null;
+    const triggerEl = document.getElementById('bot-flow-trigger') as HTMLSelectElement | null;
+    const kwEl = document.getElementById('bot-flow-keywords') as HTMLInputElement | null;
+
+    const keywords = (kwEl?.value || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    try {
+      await apiFetch(`/api/bots/${flow.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: nameEl?.value.trim() || flow.name,
+          is_active: activeEl ? activeEl.checked : flow.is_active,
+          channel: channelEl?.value || flow.channel,
+          trigger_type: triggerEl?.value || flow.trigger_type,
+          trigger_keywords: keywords,
+          nodes_json: parseNodes(flow.nodes_json),
+        }),
+      });
+      await reloadFlows();
+      showSystemToast('Flujo guardado', 'Los cambios del Bot CRM se guardaron correctamente.', 'success');
+    } catch (err) {
+      showSystemToast('Error al guardar', (err as Error).message, 'danger');
+    }
+  });
+
+  document.querySelector('.js-bot-delete-flow')?.addEventListener('click', async () => {
+    const flow = getCurrentFlow();
+    if (!flow) return;
+    const confirmed = await showSystemConfirmModal({
+      title: 'Eliminar Flujo de Bot',
+      description: `¿Seguro que deseas eliminar "${flow.name}"? Esta acción no se puede deshacer.`,
+      confirmLabel: 'Eliminar flujo',
+      cancelLabel: 'Cancelar',
+      danger: true,
+    });
+    if (!confirmed) return;
+    try {
+      await apiFetch(`/api/bots/${flow.id}`, { method: 'DELETE' });
+      botState.selectedFlowId = null;
+      botState.selectedNodeId = null;
+      await reloadFlows();
+      showSystemToast('Flujo eliminado', 'El flujo fue eliminado.', 'info');
+    } catch (err) {
+      showSystemToast('Error', (err as Error).message, 'danger');
+    }
+  });
+
+  // Simulador en vivo
+  document.querySelectorAll('.js-bot-toggle-sim').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      botState.simulatorOpen = !botState.simulatorOpen;
+      if (botState.simulatorOpen) botState.selectedNodeId = null;
+      rerender();
+    });
+  });
+
+  document.querySelector('.js-bot-sim-reset')?.addEventListener('click', () => {
+    botState.simulatorMessages = [];
+    botState.simulatorTranscript = [];
+    botState.simulatorInput = '';
+    rerender();
+  });
+
+  const runLocalSimulation = (nodes: BotNodeItem[], customerMessages: string[]): SimulatedTranscriptItem[] => {
+    const out: SimulatedTranscriptItem[] = [];
+    const vars: Record<string, string> = {};
+    const interp = (s: string) =>
+      String(s || '')
+        .replace(/\{\{\s*nombre\s*\}\}/gi, 'Cliente Demo')
+        .replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, k) => vars[k] || '');
+    let cursor = 0;
+    if (customerMessages.length > 0) {
+      out.push({ sender: 'customer', text: customerMessages[0] });
+      vars.last_customer_message = customerMessages[0];
+      cursor = 1;
+    }
+    for (const n of nodes) {
+      if (n.type === 'bot_says') {
+        out.push({ sender: 'bot', text: interp(n.text || '(Mensaje vacío)'), nodeType: n.type });
+      } else if (n.type === 'interactive_buttons') {
+        out.push({
+          sender: 'bot',
+          text: interp(n.text || 'Elige una opción:'),
+          header: n.header_text || '',
+          footer: n.footer_text || '',
+          buttons: (n.buttons || []).slice(0, 3),
+          nodeType: n.type,
+        });
+        if (cursor < customerMessages.length) {
+          const r = customerMessages[cursor++];
+          out.push({ sender: 'customer', text: r });
+          if (n.variable) vars[n.variable] = r;
+          vars.last_customer_message = r;
+        } else {
+          out.push({ sender: 'system', text: 'Haz clic en un botón arriba o escribe una respuesta...', nodeType: n.type });
+          break;
+        }
+      } else if (n.type === 'interactive_list') {
+        out.push({
+          sender: 'bot',
+          text: interp(n.text || 'Selecciona de la lista:'),
+          header: n.header_text || '',
+          footer: n.footer_text || '',
+          listLabel: n.list_button_label || 'Ver opciones',
+          buttons: (n.buttons || []).slice(0, 10),
+          nodeType: n.type,
+        });
+        if (cursor < customerMessages.length) {
+          const r = customerMessages[cursor++];
+          out.push({ sender: 'customer', text: r });
+          if (n.variable) vars[n.variable] = r;
+          vars.last_customer_message = r;
+        } else {
+          out.push({ sender: 'system', text: 'Haz clic en una opción de la lista o escribe...', nodeType: n.type });
+          break;
+        }
+      } else if (n.type === 'cta_url_button') {
+        out.push({
+          sender: 'bot',
+          text: interp(n.text || ''),
+          header: n.header_text || '',
+          footer: n.footer_text || '',
+          cta: { label: n.cta_label || 'Abrir enlace', url: n.cta_url || '#' },
+          nodeType: n.type,
+        });
+      } else if (n.type === 'send_media') {
+        out.push({
+          sender: 'bot',
+          text: interp(n.text || ''),
+          media: { type: n.media_type || 'image', url: n.media_url || '', filename: n.media_filename || 'archivo' },
+          nodeType: n.type,
+        });
+      } else if (n.type === 'octuvia_template') {
+        out.push({
+          sender: 'bot',
+          text: `Parámetros: ${(n.template_params || []).join(', ') || 'ninguno'}`,
+          template: { name: n.template_name || 'sin_nombre', lang: n.template_lang || 'es' },
+          nodeType: n.type,
+        });
+      } else if (n.type === 'octuvia_flow') {
+        out.push({
+          sender: 'bot',
+          text: interp(n.text || 'Completa este formulario:'),
+          flow: { id: n.flow_id || 'FLOW_ID', cta: n.flow_cta || 'Abrir formulario' },
+          nodeType: n.type,
+        });
+      } else if (n.type === 'send_location') {
+        out.push({
+          sender: 'bot',
+          text: n.location_address || '',
+          location: { name: n.location_name || 'Ubicación', address: n.location_address, lat: n.location_lat, lng: n.location_lng },
+          nodeType: n.type,
+        });
+      } else if (n.type === 'octuvia_webhook') {
+        out.push({ sender: 'system', text: `Webhook ${n.webhook_method || 'POST'} -> ${n.webhook_url || '(sin URL)'}`, nodeType: n.type });
+      } else if (n.type === 'menu_options') {
+        out.push({
+          sender: 'bot',
+          text: interp(n.text || 'Opciones:'),
+          buttons: (n.options || []).map((o, i) => ({ id: `opt_${i + 1}`, title: `${i + 1}. ${o}` })),
+          nodeType: n.type,
+        });
+        if (cursor < customerMessages.length) {
+          const r = customerMessages[cursor++];
+          out.push({ sender: 'customer', text: r });
+          if (n.variable) vars[n.variable] = r;
+          vars.last_customer_message = r;
+        } else {
+          out.push({ sender: 'system', text: 'Esperando selección del cliente...', nodeType: n.type });
+          break;
+        }
+      } else if (n.type === 'customer_says') {
+        if (cursor < customerMessages.length) {
+          const r = customerMessages[cursor++];
+          out.push({ sender: 'customer', text: r });
+          if (n.variable) vars[n.variable] = r;
+          vars.last_customer_message = r;
+        } else {
+          out.push({ sender: 'system', text: `Esperando respuesta (${n.variable || 'entrada'})...`, nodeType: n.type });
+          break;
+        }
+      } else if (n.type === 'decision_box') {
+        const val = String(vars[n.variable || 'last_customer_message'] || '').toLowerCase();
+        const cmp = String(n.value || '').toLowerCase();
+        const passed = n.condition === 'equals' ? val === cmp : val.includes(cmp);
+        out.push({ sender: 'system', text: `Decisión "${n.label}": ${passed ? 'COINCIDE' : 'NO COINCIDE'}`, nodeType: n.type });
+      } else if (n.type === 'create_ticket') {
+        out.push({ sender: 'system', text: `Acción: Se creará Ticket [${n.ticket_priority || 'medium'}] — ${n.ticket_subject || 'Soporte'}`, nodeType: n.type });
+      } else if (n.type === 'assign_agent') {
+        if (n.text) out.push({ sender: 'bot', text: interp(n.text), nodeType: n.type });
+        out.push({ sender: 'system', text: `Acción: Asignado a asesor humano${n.pause_bot !== false ? ' (Bot pausado)' : ''}`, nodeType: n.type });
+      } else if (n.type === 'add_tag') {
+        out.push({ sender: 'system', text: `Acción: Etiqueta aplicada "${n.tag_name || ''}"`, nodeType: n.type });
+      } else if (n.type === 'move_pipeline') {
+        out.push({ sender: 'system', text: `Acción: Lead movido a etapa "${n.stage_slug || 'new'}"`, nodeType: n.type });
+      } else if (n.type === 'custom_field') {
+        out.push({ sender: 'system', text: `Acción: Campo "${n.field_name || ''}" guardado en contacto`, nodeType: n.type });
+      } else if (n.type === 'end_connection') {
+        if (n.text) out.push({ sender: 'bot', text: interp(n.text), nodeType: n.type });
+        out.push({ sender: 'system', text: `Fin del flujo${n.trigger_survey ? ' + Envío de Encuesta' : ''}`, nodeType: n.type });
+        break;
+      }
+    }
+    return out;
+  };
+
+  const executeSimulationStep = async (msgText: string) => {
+    const flow = getCurrentFlow();
+    if (!flow || !msgText.trim()) return;
+    botState.simulatorMessages.push(msgText.trim());
+    botState.simulatorInput = '';
+    const currentNodes = parseNodes(flow.nodes_json);
+    // Simulación instantánea local (soporta siempre todos los nodos Octuvia aunque el servidor no se haya reiniciado)
+    botState.simulatorTranscript = runLocalSimulation(currentNodes, botState.simulatorMessages);
+    rerender();
+    // Sincronizar también con el backend si responde con formato enriquecido
+    try {
+      const res = await apiFetch<{ transcript: SimulatedTranscriptItem[] }>(
+        `/api/bots/${flow.id}/simulate`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            messages: botState.simulatorMessages,
+            nodes_json: currentNodes,
+          }),
+        }
+      );
+      if (Array.isArray(res.transcript) && res.transcript.length >= botState.simulatorTranscript.length) {
+        botState.simulatorTranscript = res.transcript;
+        rerender();
+      }
+    } catch {
+      // Mantener simulación local
+    }
+  };
+
+  document.getElementById('bot-sim-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = document.getElementById('bot-sim-input') as HTMLInputElement | null;
+    if (!input || !input.value.trim()) return;
+    await executeSimulationStep(input.value.trim());
+  });
+
+  document.querySelectorAll('.js-bot-sim-click-opt').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const val = btn.getAttribute('data-opt-value') || '';
+      if (val) await executeSimulationStep(val);
+    });
+  });
+}

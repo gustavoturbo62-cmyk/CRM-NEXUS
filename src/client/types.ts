@@ -38,7 +38,97 @@ export interface SystemSettings {
 
   favicon_url: string;
   pwa_logo_url: string;
+  chat_theme?: 'material3' | 'ios' | 'whatsapp';
+  datepicker_style?: 'm3-expressive' | 'm3-filled' | 'glass-ios' | 'compact-minimal';
+  select_style?: 'm3-outlined' | 'm3-filled' | 'glass-ios' | 'compact-minimal';
+  number_input_style?: 'm3-stepper' | 'm3-filled' | 'm3-pill' | 'compact-minimal';
+  plan_name?: string;
+  plan_price_usd?: number;
+  plan_status?: 'active' | 'trial' | 'suspended' | string;
+  plan_start_date?: string;
+  plan_renewal_date?: string;
+  storage_quota_gb?: number;
+  storage_extra_price_usd?: number;
+  storage_upgrade_url?: string;
   updated_at?: string;
+}
+
+export interface StorageUsageSummary {
+  usedBytes: number;
+  originalBytes: number;
+  savedBytes: number;
+  quotaGb: number;
+  quotaBytes: number;
+  percentUsed: number;
+  fileCount: number;
+  provider: 'r2' | 'local';
+  bucketName: string;
+  extraPriceUsd: number;
+  upgradeUrl: string;
+  planName: string;
+  planPriceUsd: number;
+  planStatus: string;
+  planStartDate?: string;
+  planRenewalDate: string;
+  isExpired?: boolean;
+  daysUntilExpiry?: number | null;
+  byCategory: {
+    images: { count: number; bytes: number };
+    videos: { count: number; bytes: number };
+    audios: { count: number; bytes: number };
+    documents: { count: number; bytes: number };
+  };
+}
+
+export interface StorageFileItem {
+  id: number;
+  storage_provider: 'r2' | 'local';
+  object_key: string;
+  public_url: string;
+  filename: string;
+  mime_type: string;
+  folder: string;
+  size_bytes: number;
+  original_size_bytes: number;
+  created_at: string;
+}
+
+export interface GodModeOverview {
+  diagnostics: {
+    dbEngine: string;
+    nodeVersion: string;
+    platform: string;
+    uptimeSec: number;
+    rssMb: number;
+    heapUsedMb: number;
+    totalMemMb: number;
+    freeMemMb: number;
+    sseClients: number;
+    whatsappStatus: string;
+    whatsappPhone: string;
+    r2Configured: boolean;
+    r2Bucket: string;
+    counts: {
+      users: number;
+      conversations: number;
+      messages: number;
+      quickReplies: number;
+      notes: number;
+    };
+  };
+  storage: StorageUsageSummary;
+  settings: SystemSettings;
+  users: Array<{
+    id: number;
+    full_name: string;
+    email: string;
+    status: string;
+    avatar_url: string;
+    last_login?: string;
+    role_name: string;
+    role_color: string;
+  }>;
+  files: StorageFileItem[];
 }
 
 export interface ChannelConnections {
@@ -75,6 +165,16 @@ export interface ChannelConnections {
   tt_client_key: string;
   tt_access_token: string;
   tt_sync_leads: boolean;
+  octuvia_api_key?: string;
+  octuvia_account_id?: string;
+  octuvia_webhook_secret?: string;
+  octuvia_platform?: string;
+
+  r2_account_id?: string;
+  r2_access_key_id?: string;
+  r2_secret_access_key?: string;
+  r2_bucket_name?: string;
+  r2_public_url?: string;
 }
 
 export interface OmnichannelConversation {
@@ -83,11 +183,16 @@ export interface OmnichannelConversation {
   contact_name: string;
   contact_handle: string;
   avatar_color: string;
+  avatar_url?: string;
+  is_archived?: boolean;
+  is_closed?: boolean;
   unread_count: number;
   estimated_value: number;
   tag: string;
   tags_json?: string;
   assigned_user_id?: number | null;
+  bot_enabled?: boolean;
+  bot_paused_by?: number | null;
   last_message_text: string;
   last_message_time: string;
 }
@@ -113,6 +218,10 @@ export interface OmnichannelMessage {
   is_forwarded?: boolean;
   is_edited?: boolean;
   is_deleted?: boolean;
+  is_pinned?: boolean;
+  reactions_json?: string | Array<{ emoji: string; user_id?: number; user_name?: string }>;
+  system_event_type?: string;
+  system_event_meta?: Record<string, any> | string;
 }
 
 export interface QuickReplyItem {
@@ -198,4 +307,210 @@ export interface GlobalTableColumn<T> {
   label: string;
   render: (row: T) => string;
   isActions?: boolean;
+}
+
+export type BotNodeType =
+  | 'bot_says'
+  | 'customer_says'
+  | 'interactive_buttons'
+  | 'interactive_list'
+  | 'cta_url_button'
+  | 'send_media'
+  | 'octuvia_template'
+  | 'octuvia_flow'
+  | 'send_location'
+  | 'octuvia_webhook'
+  | 'menu_options'
+  | 'decision_box'
+  | 'create_ticket'
+  | 'assign_agent'
+  | 'add_tag'
+  | 'move_pipeline'
+  | 'custom_field'
+  | 'end_connection';
+
+export interface BotButtonOption {
+  id: string;
+  title: string;
+  description?: string;
+}
+
+export interface BotNodeItem {
+  id: string;
+  type: BotNodeType;
+  label: string;
+  text?: string;
+  header_text?: string;
+  footer_text?: string;
+  variable?: string;
+  placeholder?: string;
+  options?: string[];
+  buttons?: BotButtonOption[];
+  list_button_label?: string;
+  cta_label?: string;
+  cta_url?: string;
+  media_type?: 'image' | 'video' | 'audio' | 'document';
+  media_url?: string;
+  media_filename?: string;
+  template_name?: string;
+  template_lang?: string;
+  template_params?: string[];
+  flow_id?: string;
+  flow_cta?: string;
+  flow_screen?: string;
+  location_name?: string;
+  location_address?: string;
+  location_lat?: string;
+  location_lng?: string;
+  webhook_url?: string;
+  webhook_method?: 'POST' | 'GET';
+  condition?: 'contains' | 'equals' | 'starts_with' | 'not_empty';
+  value?: string;
+  true_action?: string;
+  false_action?: string;
+  ticket_category?: string;
+  ticket_priority?: 'low' | 'medium' | 'high' | 'critical';
+  ticket_subject?: string;
+  assigned_user_id?: number | null;
+  pause_bot?: boolean;
+  tag_name?: string;
+  stage_slug?: string;
+  deal_amount?: number;
+  field_name?: string;
+  trigger_survey?: boolean;
+}
+
+export interface BotFlowItem {
+  id: number;
+  name: string;
+  description: string;
+  channel: 'all' | 'whatsapp' | 'facebook' | 'instagram' | 'tiktok';
+  trigger_type: 'keyword' | 'first_message' | 'always';
+  trigger_keywords: string[] | string;
+  is_active: boolean;
+  nodes_json: BotNodeItem[] | string;
+  updated_at?: string;
+  created_at?: string;
+}
+
+export interface CrmStageItem {
+  id: number;
+  name: string;
+  slug: string;
+  color: string;
+  sort_order: number;
+}
+
+export interface CrmDealItem {
+  id: number;
+  title: string;
+  contact_id?: number | null;
+  conversation_id?: number | null;
+  stage_id: number;
+  amount: number | string;
+  close_date: string;
+  assigned_user_id?: number | null;
+  notes: string;
+  status: 'open' | 'won' | 'lost';
+  contact_name?: string;
+  contact_company?: string;
+  contact_avatar?: string;
+  assigned_name?: string;
+  assigned_avatar?: string;
+  stage_name?: string;
+  stage_color?: string;
+}
+
+export interface CrmContactItem {
+  id: number;
+  full_name: string;
+  company: string;
+  contact_type: 'individual' | 'company';
+  phone: string;
+  email: string;
+  tax_id: string;
+  address: string;
+  job_position: string;
+  website: string;
+  language: string;
+  country: string;
+  avatar_url: string;
+  tags_json?: string | string[];
+  custom_fields_json?: string | Record<string, any>;
+  internal_note: string;
+  conversation_id?: number | null;
+  is_archived?: boolean;
+  created_at?: string;
+}
+
+export interface CrmTicketItem {
+  id: number;
+  ticket_code: string;
+  subject: string;
+  description: string;
+  category: string;
+  sub_category: string;
+  ticket_type: string;
+  priority: 'low' | 'medium' | 'high' | 'critical';
+  status: 'open' | 'in_progress' | 'resolved' | 'closed' | 'rejected' | 'on_hold';
+  source_channel: string;
+  conversation_id?: number | null;
+  contact_id?: number | null;
+  assigned_user_id?: number | null;
+  created_by_name: string;
+  sla_due_at?: string;
+  assigned_name?: string;
+  assigned_avatar?: string;
+  contact_name?: string;
+  contact_email?: string;
+  contact_company?: string;
+  conv_contact_name?: string;
+  conv_handle?: string;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface CrmSurveyItem {
+  id: number;
+  title: string;
+  type: 'nps' | 'csat' | 'ces';
+  question_text: string;
+  is_active: boolean;
+  trigger_on_close: boolean;
+  created_at?: string;
+}
+
+export interface SurveyMetricBreakdown {
+  count: number;
+  avg: number;
+  npsPct: number;
+  promotersPct: number;
+  passivePct: number;
+  detractorsPct: number;
+}
+
+export interface SurveyDashboardData {
+  surveys: CrmSurveyItem[];
+  responses: Array<{
+    id: number;
+    survey_id: number;
+    survey_title: string;
+    survey_type: string;
+    conversation_id?: number | null;
+    contact_name?: string;
+    channel?: string;
+    score: number | null;
+    comment: string;
+    status: 'sent' | 'answered' | 'skipped';
+    created_at: string;
+  }>;
+  summary: {
+    total: number;
+    answered: number;
+    skipped: number;
+    pending: number;
+    nps: SurveyMetricBreakdown;
+    ces: SurveyMetricBreakdown;
+    csat: SurveyMetricBreakdown;
+  };
 }

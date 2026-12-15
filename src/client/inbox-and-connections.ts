@@ -11,9 +11,11 @@ import {
   formatSystemCurrency,
   showSystemToast,
   showSystemConfirmModal,
+  showSystemFormModal,
 } from './theme-engine';
 import { svgIcon, IconName, filledBrandIcon, BrandChannelName } from './icons';
 import { openWhatsAppPhotoEditor } from './photo-editor';
+import { compressImageFileToDataUrl } from './god-mode';
 
 export interface PendingMediaAttachment {
   media_type: 'image' | 'video' | 'audio' | 'document' | 'sticker';
@@ -47,7 +49,8 @@ export interface OmnichannelSubState {
   channelFilter: 'all' | 'whatsapp' | 'facebook' | 'instagram' | 'tiktok';
   tagFilter: string;
   searchQuery: string;
-  sideDrawerTab: 'none' | 'notes' | 'tags';
+  sideDrawerTab: 'none' | 'profile' | 'gallery' | 'soon';
+  galleryFilter?: 'all' | 'image' | 'video' | 'document';
   pendingAttachment: PendingMediaAttachment | null;
   replyingTo?: {
     id: number;
@@ -69,11 +72,12 @@ function escapeHtml(str: string): string {
     .replace(/'/g, '&#039;');
 }
 
-function renderDeliveryChecks(status?: 'sent' | 'delivered' | 'read'): string {
+function renderDeliveryChecks(status?: 'sent' | 'delivered' | 'read', msgId?: number): string {
   const currentStatus = status || 'read';
+  const attr = msgId ? ` data-delivery-checks="${msgId}"` : '';
   if (currentStatus === 'sent') {
     return `
-      <span class="msg-checks check-sent" title="Enviado">
+      <span class="msg-checks check-sent"${attr} title="Enviado">
         <svg width="15" height="15" viewBox="0 0 16 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M3 8.5L6.5 12L13 3.5"/>
         </svg>
@@ -82,7 +86,7 @@ function renderDeliveryChecks(status?: 'sent' | 'delivered' | 'read'): string {
   }
   if (currentStatus === 'delivered') {
     return `
-      <span class="msg-checks check-delivered" title="Entregado">
+      <span class="msg-checks check-delivered"${attr} title="Entregado">
         <svg width="18" height="15" viewBox="0 0 20 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M2 8.5L5.5 12L12 3.5"/>
           <path d="M7 8.5L10.5 12L17 3.5"/>
@@ -91,7 +95,7 @@ function renderDeliveryChecks(status?: 'sent' | 'delivered' | 'read'): string {
     `;
   }
   return `
-    <span class="msg-checks check-read" title="Visto / Leído">
+    <span class="msg-checks check-read"${attr} title="Visto / Leído">
       <svg width="18" height="15" viewBox="0 0 20 15" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M2 8.5L5.5 12L12 3.5"/>
         <path d="M7 8.5L10.5 12L17 3.5"/>
@@ -125,7 +129,11 @@ export function renderMinimalTagPill(
   return `<span class="tag-pill-minimal ${extraClass}" style="--tag-color:${color};" ${attrs}><span class="tag-dot"></span><span>${tagName}</span></span>`;
 }
 
-function readLocalFileAsDataUrl(file: File): Promise<string> {
+async function readLocalFileAsDataUrl(file: File): Promise<string> {
+  if (file.type && file.type.startsWith('image/')) {
+    const compressed = await compressImageFileToDataUrl(file, 1600, 0.8);
+    return compressed.dataUrl;
+  }
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
@@ -265,14 +273,43 @@ function extractUrlsFromText(text: string): string[] {
 
 function renderFormattedMessageText(text: string): string {
   if (!text) return '';
-  const escaped = escapeHtml(text);
-  return escaped.replace(
-    /(https?:\/\/[^\s<>"']+|www\.[^\s<>"']+)/gi,
-    (url) => {
-      const fullUrl = url.startsWith('http') ? url : `https://${url}`;
-      return `<a href="${fullUrl}" target="_blank" rel="noopener noreferrer" class="chat-inline-link" onclick="event.stopPropagation();">${url}</a>`;
-    }
-  );
+  let out = escapeHtml(text);
+
+  // Proteger bloques de código ```...``` y código en línea `...`
+  const codePlaceholders: string[] = [];
+  out = out.replace(/```([\s\S]*?)```/g, (_m, code) => {
+    const idx = codePlaceholders.length;
+    codePlaceholders.push(`<pre class="m3-code-block"><code>${code.replace(/^\n+|\n+$/g, '')}</code></pre>`);
+    return `\u0000CODEBLOCK_${idx}\u0000`;
+  });
+  out = out.replace(/`([^`\n]+)`/g, (_m, code) => {
+    const idx = codePlaceholders.length;
+    codePlaceholders.push(`<code class="m3-inline-code">${code}</code>`);
+    return `\u0000CODEINLINE_${idx}\u0000`;
+  });
+
+  // Enlaces
+  out = out.replace(/(https?:\/\/[^\s<>"']+|www\.[^\s<>"']+)/gi, (url) => {
+    const fullUrl = url.startsWith('http') ? url : `https://${url}`;
+    return `<a href="${fullUrl}" target="_blank" rel="noopener noreferrer" class="chat-inline-link" onclick="event.stopPropagation();">${url}</a>`;
+  });
+
+  // Listas estilo WhatsApp (- punto, * punto, 1. numerada) antes de negrita/cursiva
+  out = out.replace(/^(?:-|\*)\s+(.+)$/gm, '<span class="m3-msg-list-item"><span class="m3-msg-bullet">•</span><span>$1</span></span>');
+  out = out.replace(/^(\d+)\.\s+(.+)$/gm, '<span class="m3-msg-list-item"><span class="m3-msg-num">$1.</span><span>$2</span></span>');
+
+  // Negrita (**texto** o *texto*), Cursiva (_texto_), Tachado (~texto~)
+  out = out.replace(/\*\*([^\*\n]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/(^|[\s(>])\*([^\*\n]+)\*(?=$|[\s.,!?;:)<])/g, '$1<strong>$2</strong>');
+  out = out.replace(/(^|[\s(>])_([^_\n]+)_(?=$|[\s.,!?;:)<])/g, '$1<em>$2</em>');
+  out = out.replace(/(^|[\s(>])~([^~\n]+)~(?=$|[\s.,!?;:)<])/g, '$1<s>$2</s>');
+
+  // Cita / Párrafo destacado (&gt; texto)
+  out = out.replace(/^&gt;\s?(.+)$/gm, '<span class="m3-msg-quote-line">$1</span>');
+
+  // Restaurar bloques de código
+  out = out.replace(/\u0000CODE(?:BLOCK|INLINE)_(\d+)\u0000/g, (_m, i) => codePlaceholders[Number(i)] || '');
+  return out;
 }
 
 function renderLinkPreviewCardsHtml(text: string): string {
@@ -342,7 +379,11 @@ async function hydrateLinkPreviews(): Promise<void> {
     try {
       let data = linkPreviewClientCache.get(url);
       if (!data) {
-        data = await fetch(`/api/link-preview?url=${encodeURIComponent(url)}`).then((r) => r.json());
+        const tk = localStorage.getItem('nexus_crm_token') || '';
+        data = await fetch(`/api/link-preview?url=${encodeURIComponent(url)}`, {
+          headers: tk ? { Authorization: `Bearer ${tk}` } : {},
+        }).then((r) => (r.ok ? r.json() : null));
+        if (!data) return;
         if (data && !data.error) linkPreviewClientCache.set(url, data);
       }
       if (!data || data.error) return;
@@ -447,34 +488,583 @@ function renderMessageMediaHtml(m: OmnichannelMessage): string {
       </div>
     `;
   }
+  const extMatch = filename.split('.').pop();
+  const ext = extMatch && extMatch.length <= 5 ? extMatch.toUpperCase() : 'DOC';
+  const isPdf = ext === 'PDF' || Boolean(m.media_mimetype?.toLowerCase().includes('pdf')) || url.startsWith('data:application/pdf');
+  const thumbHtml = isPdf
+    ? `<div class="m3-doc-thumb-box is-pdf">
+        <iframe src="${url}#toolbar=0&navpanes=0&scrollbar=0&page=1" class="m3-doc-thumb-iframe" tabindex="-1" aria-hidden="true"></iframe>
+        <span class="m3-doc-thumb-pill">PDF</span>
+      </div>`
+    : `<div class="m3-doc-thumb-box">
+        <div class="m3-doc-page-mock">
+          <div class="m3-doc-page-lines"><span></span><span></span><span></span></div>
+          <span class="m3-doc-page-ext">${escapeHtml(ext)}</span>
+        </div>
+      </div>`;
+
   return `
     <div class="chat-media-attachment">
-      <div class="chat-media-doc-card js-open-media-lightbox" data-media-type="document" data-media-url="${url}" data-media-title="${escapeHtml(filename)}" style="cursor:pointer;display:flex;align-items:center;gap:0.6rem;">
-        ${svgIcon('fileText', 20)}
-        <div style="overflow:hidden;flex:1;">
-          <strong style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(filename)}</strong>
-          <span style="font-size:0.7rem;opacity:0.8;">Clic para visualizar o descargar</span>
+      <div class="m3-doc-card m3-doc-card-with-thumb js-open-media-lightbox" data-media-type="document" data-media-url="${url}" data-media-title="${escapeHtml(filename)}">
+        ${thumbHtml}
+        <div class="m3-doc-footer-row">
+          <div class="m3-doc-icon-box">
+            ${svgIcon('fileText', 18)}
+          </div>
+          <div class="m3-doc-info">
+            <strong class="m3-doc-title">${escapeHtml(filename)}</strong>
+            <span class="m3-doc-meta">
+              <span class="m3-doc-ext-badge">${escapeHtml(ext)}</span>
+              <span>Toca para ver o descargar</span>
+            </span>
+          </div>
+          <a href="${url}" download="${escapeHtml(filename)}" class="m3-doc-download-btn" title="Descargar documento" onclick="event.stopPropagation();">
+            ${svgIcon('download', 16)}
+          </a>
         </div>
-        <a href="${url}" download="${escapeHtml(filename)}" title="Descargar documento" style="color:inherit;padding:0.25rem;display:inline-flex;" onclick="event.stopPropagation();">
-          ${svgIcon('download', 15)}
-        </a>
       </div>
     </div>
   `;
 }
 
+function parseReactionsJson(
+  raw?: string | Array<{ emoji: string; user_id?: number; user_name?: string }>
+): Array<{ emoji: string; user_id?: number; user_name?: string }> {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function renderMessageReactionsHtml(m: OmnichannelMessage): string {
+  const list = parseReactionsJson(m.reactions_json);
+  if (list.length === 0) return '';
+  const counts = new Map<string, { count: number; users: string[] }>();
+  list.forEach((r) => {
+    if (!r.emoji) return;
+    const prev = counts.get(r.emoji) || { count: 0, users: [] };
+    prev.count += 1;
+    if (r.user_name) prev.users.push(r.user_name);
+    counts.set(r.emoji, prev);
+  });
+  if (counts.size === 0) return '';
+  return `
+    <div class="m3-reactions-row">
+      ${Array.from(counts.entries())
+        .map(
+          ([emoji, info]) => `
+        <button
+          type="button"
+          class="m3-reaction-chip js-toggle-reaction"
+          data-id="${m.id}"
+          data-emoji="${escapeHtml(emoji)}"
+          title="${escapeHtml(info.users.join(', ') || 'Reacción')}"
+        >
+          <span>${escapeHtml(emoji)}</span>
+          ${info.count > 1 ? `<span class="m3-reaction-count">${info.count}</span>` : ''}
+        </button>
+      `
+        )
+        .join('')}
+    </div>
+  `;
+}
+
+function renderLocationCardHtml(text: string): string {
+  if (!text) return '';
+  let decodedText = text;
+  try {
+    decodedText = decodeURIComponent(text);
+  } catch {}
+  const mapsUrlMatch = text.match(/https?:\/\/(?:www\.)?(?:maps\.google\.com|google\.com\/maps|maps\.app\.goo\.gl)\S*/i);
+  const coordsMatch = decodedText.match(/(-?\d{1,2}\.\d{4,})\s*,\s*(-?\d{1,3}\.\d{4,})/);
+  if (!mapsUrlMatch && !coordsMatch) return '';
+
+  const mapUrl = mapsUrlMatch
+    ? mapsUrlMatch[0]
+    : `https://www.google.com/maps?q=${coordsMatch![1]},${coordsMatch![2]}`;
+  const coordsLabel = coordsMatch
+    ? `${coordsMatch[1]}, ${coordsMatch[2]}`
+    : 'Ver punto exacto en el mapa';
+
+  return `
+    <a href="${escapeHtml(mapUrl)}" target="_blank" rel="noopener noreferrer" class="m3-location-card m3-location-card-v2" onclick="event.stopPropagation();">
+      <div class="m3-location-map-banner">
+        <div class="m3-map-grid-lines" aria-hidden="true"></div>
+        <span class="m3-map-provider-chip">${svgIcon('mapPin', 11)} Google Maps</span>
+        <span class="m3-location-pin-circle">${svgIcon('mapPin', 20)}</span>
+      </div>
+      <div class="m3-location-card-footer">
+        <div class="m3-location-info">
+          <strong class="m3-location-title">Ubicación compartida</strong>
+          <span class="m3-location-coords">${escapeHtml(coordsLabel)}</span>
+        </div>
+        <span class="m3-location-open-pill">
+          <span>Abrir</span>
+          ${svgIcon('externalLink', 13)}
+        </span>
+      </div>
+    </a>
+  `;
+}
+
 // ============================================================================
-// VISTA DEL MÓDULO PRINCIPAL: BANDEJA DE MENSAJES OMNICANAL TIPO WHATSAPP
+// VISTA DEL MÓDULO PRINCIPAL: BANDEJA DE MENSAJES OMNICANAL (MATERIAL DESIGN 3)
 // ============================================================================
+function renderSingleMessageHtml(
+  m: OmnichannelMessage,
+  isLatest: boolean,
+  lastSentMessageId?: number | null
+): string {
+      // Eventos de sistema en línea y Tarjetas Embebidas de Ticket (estilo CX Hub)
+      if (m.system_event_type) {
+        let meta: Record<string, any> = {};
+        if (m.system_event_meta) {
+          if (typeof m.system_event_meta === 'string') {
+            try {
+              meta = JSON.parse(m.system_event_meta);
+            } catch {
+              meta = {};
+            }
+          } else {
+            meta = m.system_event_meta;
+          }
+        }
+
+        if (m.system_event_type === 'ticket_created' && meta.ticket_code) {
+          const prio = String(meta.priority || 'medium');
+          return `
+            <div class="cx-embedded-ticket-wrap" data-msg-id="${m.id}">
+              <div class="cx-system-event-line">
+                <span class="cx-sys-icon is-blue">${svgIcon('ticket', 13)}</span>
+                <span><strong>${escapeHtml(m.sender_name || 'Sistema')}</strong> creó el ticket <strong>${escapeHtml(meta.ticket_code)}</strong></span>
+                <span class="cx-sys-time">${escapeHtml(m.time_label)}</span>
+              </div>
+              <div class="cx-embedded-ticket-card">
+                <div class="cx-embedded-ticket-head">
+                  <div>
+                    <span class="cx-ticket-code">${escapeHtml(meta.ticket_code)}</span>
+                    <strong>${escapeHtml(meta.subject || m.body)}</strong>
+                  </div>
+                  <span class="cx-prio-pill is-${escapeHtml(prio)}">${escapeHtml(prio)}</span>
+                </div>
+                <div class="cx-embedded-ticket-grid">
+                  <div><span>Cliente</span><strong>${escapeHtml(meta.customer_name || 'Cliente')}</strong></div>
+                  <div><span>Categoría</span><strong>${escapeHtml(meta.category || 'Soporte')}</strong></div>
+                  <div><span>Canal</span><strong>${escapeHtml(meta.source_channel || 'whatsapp')}</strong></div>
+                </div>
+                ${
+                  meta.description
+                    ? `<div class="cx-embedded-ticket-desc"><span>Descripción</span><p>${escapeHtml(String(meta.description))}</p></div>`
+                    : ''
+                }
+              </div>
+            </div>
+          `;
+        }
+
+        const iconName: IconName =
+          m.system_event_type === 'ticket_solved'
+            ? 'checkCircle'
+            : m.system_event_type === 'deal_updated'
+            ? 'kanban'
+            : m.system_event_type === 'survey_answered'
+            ? 'barChart'
+            : 'bot';
+        const toneClass =
+          m.system_event_type === 'ticket_solved'
+            ? 'is-green'
+            : m.system_event_type === 'deal_updated'
+            ? 'is-purple'
+            : 'is-amber';
+
+        return `
+          <div class="cx-system-event-line is-standalone" data-msg-id="${m.id}">
+            <span class="cx-sys-icon ${toneClass}">${svgIcon(iconName, 13)}</span>
+            <span><strong>${escapeHtml(m.sender_name || 'Sistema')}</strong>: ${escapeHtml(m.body)}</span>
+            <span class="cx-sys-time">${escapeHtml(m.time_label)}</span>
+          </div>
+        `;
+      }
+
+      const isIncoming = m.sender_type === 'contact';
+      const isChatbot = m.sender_type === 'chatbot';
+      const isAudio = m.media_type === 'audio';
+      const isSticker = m.media_type === 'sticker' || Boolean(m.media_url?.includes('sticker'));
+      const isImage = m.media_type === 'image' && !isSticker;
+      const isVideo = m.media_type === 'video';
+      const isPinned = Boolean(m.is_pinned);
+
+      // Caja de mensaje citado si responde a otro (con salto interactivo y miniatura de imagen)
+      const hasQuoted = Boolean(m.reply_to_body || m.reply_to_media_url);
+      const isQuotedImage = m.reply_to_media_type === 'image' || Boolean(m.reply_to_media_url);
+      const quotedReplyHtml = hasQuoted
+        ? `
+          <div class="chat-quoted-box js-jump-to-reply" data-target-id="${m.reply_to_id || ''}" title="Clic para ir al mensaje citado">
+            <div class="chat-quoted-inner">
+              <div class="chat-quoted-sender">${escapeHtml(m.reply_to_sender || 'Mensaje')}</div>
+              <div class="chat-quoted-body">
+                ${isQuotedImage ? `<span style="display:inline-flex;align-items:center;gap:0.25rem;font-weight:600;">${svgIcon('image', 12)} Foto</span> ` : ''}
+                ${escapeHtml(m.reply_to_body || (isQuotedImage ? 'Foto' : ''))}
+              </div>
+            </div>
+            ${
+              m.reply_to_media_url && isQuotedImage
+                ? `
+              <div class="chat-quoted-thumb-box">
+                <img src="${m.reply_to_media_url}" class="chat-quoted-thumb" alt="" />
+              </div>
+            `
+                : ''
+            }
+          </div>
+        `
+        : '';
+
+      const isHighlight = m.id === lastSentMessageId;
+      const highlightClass = isHighlight ? 'chat-msg-highlight-pulse' : '';
+      const isForwarded = Boolean(m.is_forwarded);
+      const forwardedLabelHtml = isForwarded
+        ? `<div class="chat-msg-forwarded-label">${svgIcon('cornerUpRight', 11)} <span>Reenviado</span></div>`
+        : '';
+      const pinnedLabelHtml = isPinned
+        ? `<div class="m3-msg-pinned-badge">${svgIcon('pin', 11)} <span>Fijado</span></div>`
+        : '';
+      const reactionsHtml = renderMessageReactionsHtml(m);
+
+      const actionsGroupHtml = `
+        <div class="chat-msg-actions-group">
+          <div class="m3-react-picker-wrapper">
+            <button
+              type="button"
+              class="chat-msg-action-btn js-open-react-picker"
+              data-id="${m.id}"
+              title="Reaccionar"
+            >
+              ${svgIcon('smile', 13)}
+            </button>
+            <div class="m3-react-popover" data-react-menu="${m.id}">
+              ${['👍', '❤️', '😂', '😮', '🙏']
+                .map(
+                  (em) =>
+                    `<button type="button" class="m3-react-opt js-toggle-reaction" data-id="${m.id}" data-emoji="${em}">${em}</button>`
+                )
+                .join('')}
+            </div>
+          </div>
+          <button
+            type="button"
+            class="chat-msg-action-btn ${isPinned ? 'is-pinned' : ''} js-pin-msg"
+            data-id="${m.id}"
+            title="${isPinned ? 'Desfijar mensaje' : 'Fijar mensaje'}"
+          >
+            ${svgIcon('pin', 13)}
+          </button>
+          <button
+            type="button"
+            class="chat-msg-action-btn js-reply-msg"
+            data-id="${m.id}"
+            data-sender="${escapeHtml(m.sender_name)}"
+            data-body="${escapeHtml(m.body || (m.media_type === 'image' ? 'Foto' : m.media_type ? `[${m.media_type}]` : ''))}"
+            data-media-type="${m.media_type || 'none'}"
+            data-media-url="${m.media_url || ''}"
+            title="Responder"
+          >
+            ${svgIcon('cornerUpLeft', 13)}
+          </button>
+          <button
+            type="button"
+            class="chat-msg-action-btn js-forward-msg"
+            data-id="${m.id}"
+            data-sender="${escapeHtml(m.sender_name)}"
+            data-body="${escapeHtml(m.body || '')}"
+            data-media-type="${m.media_type || 'none'}"
+            data-media-url="${m.media_url || ''}"
+            data-media-filename="${escapeHtml(m.media_filename || '')}"
+            title="Reenviar mensaje"
+          >
+            ${svgIcon('cornerUpRight', 13)}
+          </button>
+        </div>
+      `;
+
+      if (isAudio) {
+        const audioUrl = m.media_url || '';
+      return `
+          <div class="chat-msg-row ${isIncoming ? 'incoming' : 'outgoing'} chat-audio-msg-row ${highlightClass}" data-id="${m.id}" data-sender="${escapeHtml(m.sender_name)}" data-body="[Nota de voz]" data-media-type="audio" data-media-url="${audioUrl}" data-is-incoming="${isIncoming}" data-is-deleted="${Boolean(m.is_deleted)}" data-is-edited="${Boolean(m.is_edited)}">
+            <div class="chat-swipe-indicator-reply">${svgIcon('cornerUpLeft', 16)}</div>
+            <div class="wa-standalone-audio-card wa-audio-bubble ${isLatest ? 'latest-target' : ''} ${isIncoming ? 'incoming' : 'outgoing'}" data-audio-src="${audioUrl}">
+              ${forwardedLabelHtml}
+              ${quotedReplyHtml}
+              <div class="wa-standalone-audio-main">
+                <button type="button" class="wa-audio-play-btn js-wa-audio-toggle" aria-label="Reproducir nota de voz">
+                  ${svgIcon('play', 16)}
+                </button>
+                <div class="wa-audio-content">
+                  <div class="wa-audio-track-wrapper js-wa-audio-track">
+                    <div class="wa-audio-waveform-bars">
+                      ${[40, 65, 30, 85, 55, 95, 45, 75, 60, 90, 35, 70, 80, 50, 65, 85, 45, 95, 70, 40]
+                        .map((h) => `<span class="wa-wave-bar" style="height:${h}%;"></span>`)
+                        .join('')}
+                    </div>
+                    <div class="wa-audio-scrubber-track">
+                      <div class="wa-audio-scrubber-fill js-wa-audio-fill" style="width: 0%;"></div>
+                    </div>
+                  </div>
+                  <div class="wa-audio-meta-row">
+                    <span class="wa-audio-time-label js-wa-audio-time">0:00</span>
+                    <div class="wa-audio-sub-meta">
+                      <button type="button" class="wa-audio-speed-btn js-wa-audio-speed" title="Velocidad (1x, 1.5x, 2x)">1x</button>
+                      <span class="wa-audio-mic-indicator" title="Nota de voz">${svgIcon('mic', 12)}</span>
+                      <span class="wa-audio-time-stamp">${m.time_label}</span>
+                      ${m.is_edited ? '<span class="chat-msg-edited-badge">editado</span>' : ''}
+                      ${!isIncoming ? renderDeliveryChecks(m.delivery_status, m.id) : ''}
+                    </div>
+                  </div>
+                </div>
+              </div>
+              ${actionsGroupHtml}
+            </div>
+          </div>
+        `;
+      }
+
+      if (isSticker) {
+        const stickerUrl = m.media_url || '';
+      return `
+          <div class="chat-msg-row ${isIncoming ? 'incoming' : 'outgoing'} chat-sticker-msg-row ${highlightClass}" data-id="${m.id}" data-sender="${escapeHtml(m.sender_name)}" data-body="[Sticker]" data-media-type="sticker" data-media-url="${stickerUrl}" data-is-incoming="${isIncoming}" data-is-deleted="${Boolean(m.is_deleted)}" data-is-edited="${Boolean(m.is_edited)}">
+            <div class="chat-swipe-indicator-reply">${svgIcon('cornerUpLeft', 16)}</div>
+            <div class="wa-standalone-sticker-card ${isLatest ? 'latest-target' : ''} ${isIncoming ? 'incoming' : 'outgoing'}">
+              ${forwardedLabelHtml}
+              ${quotedReplyHtml}
+              <div class="wa-sticker-media-wrapper js-open-media-lightbox" data-media-type="image" data-media-url="${stickerUrl}" data-media-title="Sticker de ${escapeHtml(m.sender_name)}">
+                <img src="${stickerUrl}" class="wa-sticker-img" alt="Sticker" loading="lazy" />
+              </div>
+              <div class="wa-sticker-meta-row">
+                <span class="wa-sticker-time-badge">
+                  <span>${m.time_label}</span>
+                  ${m.is_edited ? '<span class="chat-msg-edited-badge">editado</span>' : ''}
+                  ${!isIncoming ? renderDeliveryChecks(m.delivery_status, m.id) : ''}
+                </span>
+              </div>
+              ${actionsGroupHtml}
+            </div>
+          </div>
+        `;
+      }
+
+      if (isImage) {
+        const imageUrl = m.media_url || '';
+        const caption =
+          m.body &&
+          !m.body.startsWith('[Foto') &&
+          m.body !== '[Foto enviada]' &&
+          m.body !== 'null'
+            ? m.body
+            : '';
+      return `
+          <div class="chat-msg-row ${isIncoming ? 'incoming' : 'outgoing'} chat-image-msg-row ${highlightClass}" data-id="${m.id}" data-sender="${escapeHtml(m.sender_name)}" data-body="${escapeHtml(caption || 'Foto')}" data-media-type="image" data-media-url="${imageUrl}" data-is-incoming="${isIncoming}" data-is-deleted="${Boolean(m.is_deleted)}" data-is-edited="${Boolean(m.is_edited)}">
+            <div class="chat-swipe-indicator-reply">${svgIcon('cornerUpLeft', 16)}</div>
+            <div class="wa-standalone-image-card ${isLatest ? 'latest-target' : ''} ${isIncoming ? 'incoming' : 'outgoing'}">
+              ${pinnedLabelHtml}
+              ${forwardedLabelHtml}
+              ${quotedReplyHtml}
+              <div class="wa-image-media-wrapper js-open-media-lightbox" data-media-type="image" data-media-url="${imageUrl}" data-media-title="${escapeHtml(m.media_filename || 'Foto de WhatsApp')}">
+                <img src="${imageUrl}" alt="${escapeHtml(m.media_filename || 'Foto')}" class="wa-standalone-image-el" loading="lazy" />
+                <div class="wa-image-gradient-overlay">
+                  <span class="wa-image-time-stamp">${m.time_label}</span>
+                  ${m.is_edited ? '<span class="chat-msg-edited-badge">editado</span>' : ''}
+                  ${!isIncoming ? renderDeliveryChecks(m.delivery_status, m.id) : ''}
+                </div>
+              </div>
+              ${caption ? `<div class="wa-image-caption-text">${renderFormattedMessageText(caption)}</div>` : ''}
+              ${caption ? renderLocationCardHtml(caption) : ''}
+              ${caption ? renderLinkPreviewCardsHtml(caption) : ''}
+              ${reactionsHtml}
+              ${actionsGroupHtml}
+            </div>
+          </div>
+        `;
+      }
+
+      if (isVideo) {
+        const videoUrl = m.media_url || '';
+        const caption =
+          m.body &&
+          !m.body.startsWith('[Video') &&
+          m.body !== '[Video enviado]' &&
+          m.body !== 'null'
+            ? m.body
+            : '';
+      return `
+          <div class="chat-msg-row ${isIncoming ? 'incoming' : 'outgoing'} chat-video-msg-row ${highlightClass}" data-id="${m.id}" data-sender="${escapeHtml(m.sender_name)}" data-body="${escapeHtml(caption || 'Video')}" data-media-type="video" data-media-url="${videoUrl}" data-is-incoming="${isIncoming}" data-is-deleted="${Boolean(m.is_deleted)}" data-is-edited="${Boolean(m.is_edited)}">
+            <div class="chat-swipe-indicator-reply">${svgIcon('cornerUpLeft', 16)}</div>
+            <div class="wa-standalone-video-card ${isLatest ? 'latest-target' : ''} ${isIncoming ? 'incoming' : 'outgoing'}">
+              ${pinnedLabelHtml}
+              ${forwardedLabelHtml}
+              ${quotedReplyHtml}
+              <div class="wa-video-media-wrapper js-open-media-lightbox" data-media-type="video" data-media-url="${videoUrl}" data-media-title="${escapeHtml(m.media_filename || 'Video de WhatsApp')}">
+                <video src="${videoUrl}" preload="metadata" playsinline class="wa-standalone-video-el" style="max-height:260px;width:100%;object-fit:cover;border-radius:14px;background:#000;display:block;"></video>
+                <div class="wa-video-play-overlay">
+                  <span class="wa-video-center-btn" title="Reproducir en Visor Moderno">
+                    ${svgIcon('play', 26)}
+                  </span>
+                </div>
+                <div class="wa-video-gradient-overlay">
+                  <span class="wa-video-time-stamp">${m.time_label}</span>
+                  ${m.is_edited ? '<span class="chat-msg-edited-badge">editado</span>' : ''}
+                  ${!isIncoming ? renderDeliveryChecks(m.delivery_status, m.id) : ''}
+                </div>
+              </div>
+              ${caption ? `<div class="wa-video-caption-text">${renderFormattedMessageText(caption)}</div>` : ''}
+              ${caption ? renderLocationCardHtml(caption) : ''}
+              ${caption ? renderLinkPreviewCardsHtml(caption) : ''}
+              ${reactionsHtml}
+              ${actionsGroupHtml}
+            </div>
+          </div>
+        `;
+      }
+
+      // Mensaje estándar (no audio, no imagen standalone, no video standalone)
+      const isDocPlaceholder =
+        m.media_type === 'document' &&
+        Boolean(m.body) &&
+        (/^\[Documento(?::\s*.*)?\]$/i.test(m.body.trim()) || m.body.trim() === m.media_filename);
+      const cleanBody =
+        m.body && m.body !== '[Audio enviado]' && !isDocPlaceholder ? m.body : '';
+      const locationCardHtml = cleanBody ? renderLocationCardHtml(cleanBody) : '';
+      const displayBody = locationCardHtml
+        ? cleanBody
+            .replace(/https?:\/\/(?:www\.)?(?:maps\.google\.com|google\.com\/maps|maps\.app\.goo\.gl)\S*/gi, '')
+            .trim()
+        : cleanBody;
+      const previewCardsHtml = cleanBody && !locationCardHtml ? renderLinkPreviewCardsHtml(cleanBody) : '';
+
+      // Card independiente para Documento (sin burbuja envolvente)
+      if (m.media_type === 'document' && m.media_url && !m.is_deleted) {
+        return `
+          <div class="chat-msg-row ${isIncoming ? 'incoming' : 'outgoing'} ${highlightClass}" data-id="${m.id}" data-sender="${escapeHtml(m.sender_name)}" data-body="${escapeHtml(m.media_filename || 'Documento')}" data-media-type="document" data-media-url="${m.media_url}" data-is-incoming="${isIncoming}" data-is-deleted="false" data-is-edited="${Boolean(m.is_edited)}">
+            <div class="chat-swipe-indicator-reply">${svgIcon('cornerUpLeft', 16)}</div>
+            <div class="m3-standalone-card-shell ${isLatest ? 'latest-target' : ''} ${isIncoming ? 'incoming' : 'outgoing'}">
+              ${pinnedLabelHtml}
+              ${forwardedLabelHtml}
+              ${quotedReplyHtml}
+              ${renderMessageMediaHtml(m)}
+              ${displayBody ? `<div class="m3-standalone-caption">${renderFormattedMessageText(displayBody)}</div>` : ''}
+              ${reactionsHtml}
+              <div class="m3-standalone-footer-row">
+                <span class="chat-msg-time">${m.time_label}</span>
+                ${m.is_edited ? '<span class="chat-msg-edited-badge">editado</span>' : ''}
+                ${!isIncoming ? renderDeliveryChecks(m.delivery_status, m.id) : ''}
+              </div>
+              ${actionsGroupHtml}
+            </div>
+          </div>
+        `;
+      }
+
+      // Card independiente para Ubicación (sin burbuja envolvente)
+      if (locationCardHtml && !m.is_deleted && (!m.media_type || m.media_type === 'none')) {
+        return `
+          <div class="chat-msg-row ${isIncoming ? 'incoming' : 'outgoing'} ${highlightClass}" data-id="${m.id}" data-sender="${escapeHtml(m.sender_name)}" data-body="${escapeHtml(displayBody || 'Ubicación')}" data-media-type="none" data-media-url="" data-is-incoming="${isIncoming}" data-is-deleted="false" data-is-edited="${Boolean(m.is_edited)}">
+            <div class="chat-swipe-indicator-reply">${svgIcon('cornerUpLeft', 16)}</div>
+            <div class="m3-standalone-card-shell ${isLatest ? 'latest-target' : ''} ${isIncoming ? 'incoming' : 'outgoing'}">
+              ${pinnedLabelHtml}
+              ${forwardedLabelHtml}
+              ${quotedReplyHtml}
+              ${locationCardHtml}
+              ${displayBody ? `<div class="m3-standalone-caption">${renderFormattedMessageText(displayBody)}</div>` : ''}
+              ${reactionsHtml}
+              <div class="m3-standalone-footer-row">
+                <span class="chat-msg-time">${m.time_label}</span>
+                ${m.is_edited ? '<span class="chat-msg-edited-badge">editado</span>' : ''}
+                ${!isIncoming ? renderDeliveryChecks(m.delivery_status, m.id) : ''}
+              </div>
+              ${actionsGroupHtml}
+            </div>
+          </div>
+        `;
+      }
+
+      // Card independiente para Enlace (sin burbuja envolvente y sin mostrar la URL cruda)
+      if (previewCardsHtml && !m.is_deleted && (!m.media_type || m.media_type === 'none')) {
+        const linkCaption = cleanBody
+          .replace(/https?:\/\/\S+/gi, '')
+          .replace(/\(\s*\)/g, '')
+          .trim();
+        return `
+          <div class="chat-msg-row ${isIncoming ? 'incoming' : 'outgoing'} ${highlightClass}" data-id="${m.id}" data-sender="${escapeHtml(m.sender_name)}" data-body="${escapeHtml(linkCaption || 'Enlace')}" data-media-type="none" data-media-url="" data-is-incoming="${isIncoming}" data-is-deleted="false" data-is-edited="${Boolean(m.is_edited)}">
+            <div class="chat-swipe-indicator-reply">${svgIcon('cornerUpLeft', 16)}</div>
+            <div class="m3-standalone-card-shell m3-standalone-link-shell ${isLatest ? 'latest-target' : ''} ${isIncoming ? 'incoming' : 'outgoing'}">
+              ${pinnedLabelHtml}
+              ${forwardedLabelHtml}
+              ${quotedReplyHtml}
+              ${linkCaption ? `<div class="m3-standalone-link-caption">${renderFormattedMessageText(linkCaption)}</div>` : ''}
+              ${previewCardsHtml}
+              ${reactionsHtml}
+              <div class="m3-standalone-footer-row">
+                <span class="chat-msg-time">${m.time_label}</span>
+                ${m.is_edited ? '<span class="chat-msg-edited-badge">editado</span>' : ''}
+                ${!isIncoming ? renderDeliveryChecks(m.delivery_status, m.id) : ''}
+              </div>
+              ${actionsGroupHtml}
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="chat-msg-row ${isIncoming ? 'incoming' : 'outgoing'} ${isChatbot ? 'is-chatbot' : ''} ${highlightClass}" data-id="${m.id}" data-sender="${escapeHtml(m.sender_name)}" data-body="${escapeHtml(cleanBody)}" data-media-type="${m.media_type || 'none'}" data-media-url="${m.media_url || ''}" data-is-incoming="${isIncoming}" data-is-deleted="${Boolean(m.is_deleted)}" data-is-edited="${Boolean(m.is_edited)}">
+          <div class="chat-swipe-indicator-reply">${svgIcon('cornerUpLeft', 16)}</div>
+          <div class="chat-msg-bubble ${isLatest ? 'latest-target' : ''}">
+            ${pinnedLabelHtml}
+            ${forwardedLabelHtml}
+            <div class="m3-msg-header-row">
+              <strong class="m3-msg-sender-name">
+                ${isChatbot ? svgIcon('bot', 12) : m.sender_type === 'broadcast' ? svgIcon('megaphone', 12) : ''}
+                <span>${m.sender_name}</span>
+              </strong>
+              <span class="m3-msg-via-label">${deliveryBadgeLabel(m.delivery_via)}</span>
+            </div>
+            ${quotedReplyHtml}
+            ${renderMessageMediaHtml(m)}
+            ${m.is_deleted ? `<div style="font-style:italic;opacity:0.72;display:flex;align-items:center;gap:0.35rem;">${svgIcon('xCircle', 13)} <span>Este mensaje fue eliminado</span></div>` : (displayBody ? `<div style="white-space:pre-wrap;word-break:break-word;">${renderFormattedMessageText(displayBody)}</div>` : '')}
+            ${!m.is_deleted ? locationCardHtml : ''}
+            ${!m.is_deleted ? previewCardsHtml : ''}
+            ${reactionsHtml}
+            <div class="chat-msg-footer-row">
+              <span class="chat-msg-time">${m.time_label}</span>
+              ${m.is_edited ? '<span class="chat-msg-edited-badge">editado</span>' : ''}
+              ${!isIncoming ? renderDeliveryChecks(m.delivery_status, m.id) : ''}
+            </div>
+            ${actionsGroupHtml}
+          </div>
+        </div>
+      `;
+
+}
+
 export function renderOmnichannelInboxModuleHtml(
   sub: OmnichannelSubState,
   currencyCode: string,
-  canCreate: boolean
+  canCreate: boolean,
+  currentUserId?: number
 ): string {
   const conn = sub.connections || ({} as any);
+  const archivedCount = sub.conversations.filter((c) => Boolean(c.is_archived)).length;
   const filteredConvs = sub.conversations.filter((c) => {
+    if (sub.tagFilter === '__archived__') {
+      if (!c.is_archived) return false;
+    } else if (c.is_archived) {
+      return false;
+    }
     if (sub.channelFilter !== 'all' && c.channel !== sub.channelFilter) return false;
-    if (sub.tagFilter) {
+    if (sub.tagFilter && sub.tagFilter !== '__archived__') {
       const convTags = parseTagsJson(c.tags_json);
       const legacyMatch = c.tag && c.tag.toLowerCase() === sub.tagFilter.toLowerCase();
       if (!convTags.some((t) => t.toLowerCase() === sub.tagFilter.toLowerCase()) && !legacyMatch) {
@@ -511,6 +1101,14 @@ export function renderOmnichannelInboxModuleHtml(
   const assignedUser = activeConv?.assigned_user_id
     ? sub.users.find((u) => u.id === activeConv.assigned_user_id) || null
     : null;
+  const isLockedByOtherAgent = Boolean(
+    activeConv &&
+      activeConv.assigned_user_id &&
+      currentUserId &&
+      Number(activeConv.assigned_user_id) !== Number(currentUserId)
+  );
+
+  const totalUnreadCount = sub.conversations.reduce((acc, c) => acc + (c.unread_count || 0), 0);
 
   const convListHtml = filteredConvs
     .map((c) => {
@@ -531,47 +1129,48 @@ export function renderOmnichannelInboxModuleHtml(
       return `
         <button type="button" class="conv-item ${isSelected ? 'active' : ''} js-select-conv" data-conv-id="${c.id}">
           <div class="conv-avatar" style="background:${c.avatar_color};">
-            <span>${initials || 'WA'}</span>
+            ${
+              c.avatar_url
+                ? `<img src="${escapeHtml(c.avatar_url)}" alt="${escapeHtml(c.contact_name)}" class="conv-avatar-img" />`
+                : `<span>${initials || 'WA'}</span>`
+            }
             <span class="conv-channel-badge ch-${c.channel}" title="${channelLabel(c.channel)}">
-              ${svgIcon(channelIconName(c.channel), 11)}
+              ${svgIcon(channelIconName(c.channel), 10)}
             </span>
           </div>
-          <div style="flex:1;overflow:hidden;min-width:0;">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.4rem;">
-              <strong style="font-size:0.86rem;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                ${c.contact_name}
-              </strong>
-              <span style="font-size:0.7rem;color:var(--text-muted);flex:none;">${c.last_message_time}</span>
+          <div class="conv-item-body">
+            <div class="conv-item-top">
+              <strong class="conv-item-name">${escapeHtml(c.contact_name)}</strong>
+              <span class="conv-item-time">${escapeHtml(c.last_message_time || '')}</span>
             </div>
-            <p style="font-size:0.78rem;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:0.12rem;">
-              ${c.last_message_text}
-            </p>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.35rem;margin-top:0.32rem;">
-              <div class="conv-tags-inline">
-                ${
-                  visibleTags.length > 0
-                    ? visibleTags.map((t) => renderMinimalTagPill(t, sub.tags)).join('')
-                    : `<span style="font-size:0.67rem;color:var(--text-muted);">${c.contact_handle}</span>`
-                }
-                ${
-                  extraTagsCount > 0
-                    ? `<span class="tag-pill-minimal" style="--tag-color:var(--text-muted);">+${extraTagsCount}</span>`
-                    : ''
-                }
-                ${
-                  assignedAgent
-                    ? `<span style="font-size:0.65rem;color:var(--text-muted);" title="Asignado a ${assignedAgent.full_name}">• ${assignedAgent.full_name.split(' ')[0]}</span>`
-                    : ''
-                }
-              </div>
+            <div class="conv-item-middle">
+              <p class="conv-item-preview">${escapeHtml(c.last_message_text || c.contact_handle || '')}</p>
               ${
                 c.unread_count > 0
-                  ? `<span style="background:var(--btn-bg);color:var(--btn-text);font-size:0.66rem;font-weight:700;padding:0.06rem 0.42rem;border-radius:99px;flex:none;">
-                      ${c.unread_count}
-                    </span>`
+                  ? `<span class="conv-unread-dot" title="${c.unread_count} sin leer">${c.unread_count > 1 ? c.unread_count : ''}</span>`
                   : ''
               }
             </div>
+            ${
+              visibleTags.length > 0 || assignedAgent || c.is_closed
+                ? `<div class="conv-item-meta">
+                    <div class="conv-tags-inline">
+                      ${c.is_closed ? `<span class="m3-conv-closed-chip">Cerrado</span>` : ''}
+                      ${visibleTags.map((t) => renderMinimalTagPill(t, sub.tags)).join('')}
+                      ${
+                        extraTagsCount > 0
+                          ? `<span class="tag-pill-minimal" style="--tag-color:var(--text-muted);">+${extraTagsCount}</span>`
+                          : ''
+                      }
+                      ${
+                        assignedAgent
+                          ? `<span class="conv-agent-chip" title="Asignado a ${escapeHtml(assignedAgent.full_name)}">${escapeHtml(assignedAgent.full_name.split(' ')[0])}</span>`
+                          : ''
+                      }
+                    </div>
+                  </div>`
+                : ''
+            }
           </div>
         </button>
       `;
@@ -579,239 +1178,7 @@ export function renderOmnichannelInboxModuleHtml(
     .join('');
 
   const messagesHtml = activeMessages
-    .map((m, idx) => {
-      const isIncoming = m.sender_type === 'contact';
-      const isChatbot = m.sender_type === 'chatbot';
-      const isLatest = idx === activeMessages.length - 1;
-      const isAudio = m.media_type === 'audio';
-      const isSticker = m.media_type === 'sticker' || Boolean(m.media_url?.includes('sticker'));
-      const isImage = m.media_type === 'image' && !isSticker;
-      const isVideo = m.media_type === 'video';
-
-      // Caja de mensaje citado si responde a otro (con salto interactivo y miniatura de imagen)
-      const hasQuoted = Boolean(m.reply_to_body || m.reply_to_media_url);
-      const isQuotedImage = m.reply_to_media_type === 'image' || Boolean(m.reply_to_media_url);
-      const quotedReplyHtml = hasQuoted
-        ? `
-          <div class="chat-quoted-box js-jump-to-reply" data-target-id="${m.reply_to_id || ''}" title="Clic para ir al mensaje citado">
-            <div class="chat-quoted-inner">
-              <div class="chat-quoted-sender">${escapeHtml(m.reply_to_sender || 'Mensaje')}</div>
-              <div class="chat-quoted-body">
-                ${isQuotedImage ? `<span style="display:inline-flex;align-items:center;gap:0.25rem;font-weight:600;">${svgIcon('image', 12)} Foto</span> ` : ''}
-                ${escapeHtml(m.reply_to_body || (isQuotedImage ? 'Foto' : ''))}
-              </div>
-            </div>
-            ${
-              m.reply_to_media_url && isQuotedImage
-                ? `
-              <div class="chat-quoted-thumb-box">
-                <img src="${m.reply_to_media_url}" class="chat-quoted-thumb" alt="" />
-              </div>
-            `
-                : ''
-            }
-          </div>
-        `
-        : '';
-
-      const isHighlight = m.id === sub.lastSentMessageId;
-      const highlightClass = isHighlight ? 'chat-msg-highlight-pulse' : '';
-      const isForwarded = Boolean(m.is_forwarded);
-      const forwardedLabelHtml = isForwarded
-        ? `<div class="chat-msg-forwarded-label">${svgIcon('cornerUpRight', 11)} <span>Reenviado</span></div>`
-        : '';
-
-      const actionsGroupHtml = `
-        <div class="chat-msg-actions-group">
-          <button
-            type="button"
-            class="chat-msg-action-btn js-reply-msg"
-            data-id="${m.id}"
-            data-sender="${escapeHtml(m.sender_name)}"
-            data-body="${escapeHtml(m.body || (m.media_type === 'image' ? 'Foto' : m.media_type ? `[${m.media_type}]` : ''))}"
-            data-media-type="${m.media_type || 'none'}"
-            data-media-url="${m.media_url || ''}"
-            title="Responder"
-          >
-            ${svgIcon('cornerUpLeft', 13)}
-          </button>
-          <button
-            type="button"
-            class="chat-msg-action-btn js-forward-msg"
-            data-id="${m.id}"
-            data-sender="${escapeHtml(m.sender_name)}"
-            data-body="${escapeHtml(m.body || '')}"
-            data-media-type="${m.media_type || 'none'}"
-            data-media-url="${m.media_url || ''}"
-            data-media-filename="${escapeHtml(m.media_filename || '')}"
-            title="Reenviar mensaje"
-          >
-            ${svgIcon('cornerUpRight', 13)}
-          </button>
-        </div>
-      `;
-
-      if (isAudio) {
-        const audioUrl = m.media_url || '';
-        return `
-          <div class="chat-msg-row ${isIncoming ? 'incoming' : 'outgoing'} chat-audio-msg-row ${highlightClass}" data-id="${m.id}" data-sender="${escapeHtml(m.sender_name)}" data-body="[Nota de voz]" data-media-type="audio" data-media-url="${audioUrl}" data-is-incoming="${isIncoming}" data-is-deleted="${Boolean(m.is_deleted)}" data-is-edited="${Boolean(m.is_edited)}">
-            <div class="chat-swipe-indicator-reply">${svgIcon('cornerUpLeft', 16)}</div>
-            <div class="wa-standalone-audio-card wa-audio-bubble ${isLatest ? 'latest-target' : ''} ${isIncoming ? 'incoming' : 'outgoing'}" data-audio-src="${audioUrl}">
-              ${forwardedLabelHtml}
-              ${quotedReplyHtml}
-              <div class="wa-standalone-audio-main">
-                <button type="button" class="wa-audio-play-btn js-wa-audio-toggle" aria-label="Reproducir nota de voz">
-                  ${svgIcon('play', 16)}
-                </button>
-                <div class="wa-audio-content">
-                  <div class="wa-audio-track-wrapper js-wa-audio-track">
-                    <div class="wa-audio-waveform-bars">
-                      ${[40, 65, 30, 85, 55, 95, 45, 75, 60, 90, 35, 70, 80, 50, 65, 85, 45, 95, 70, 40]
-                        .map((h) => `<span class="wa-wave-bar" style="height:${h}%;"></span>`)
-                        .join('')}
-                    </div>
-                    <div class="wa-audio-scrubber-track">
-                      <div class="wa-audio-scrubber-fill js-wa-audio-fill" style="width: 0%;"></div>
-                    </div>
-                  </div>
-                  <div class="wa-audio-meta-row">
-                    <span class="wa-audio-time-label js-wa-audio-time">0:00</span>
-                    <div class="wa-audio-sub-meta">
-                      <button type="button" class="wa-audio-speed-btn js-wa-audio-speed" title="Velocidad (1x, 1.5x, 2x)">1x</button>
-                      <span class="wa-audio-mic-indicator" title="Nota de voz">${svgIcon('mic', 12)}</span>
-                      <span class="wa-audio-time-stamp">${m.time_label}</span>
-                      ${m.is_edited ? '<span class="chat-msg-edited-badge">editado</span>' : ''}
-                      ${!isIncoming ? renderDeliveryChecks(m.delivery_status) : ''}
-                    </div>
-                  </div>
-                </div>
-              </div>
-              ${actionsGroupHtml}
-            </div>
-          </div>
-        `;
-      }
-
-      if (isSticker) {
-        const stickerUrl = m.media_url || '';
-        return `
-          <div class="chat-msg-row ${isIncoming ? 'incoming' : 'outgoing'} chat-sticker-msg-row ${highlightClass}" data-id="${m.id}" data-sender="${escapeHtml(m.sender_name)}" data-body="[Sticker]" data-media-type="sticker" data-media-url="${stickerUrl}" data-is-incoming="${isIncoming}" data-is-deleted="${Boolean(m.is_deleted)}" data-is-edited="${Boolean(m.is_edited)}">
-            <div class="chat-swipe-indicator-reply">${svgIcon('cornerUpLeft', 16)}</div>
-            <div class="wa-standalone-sticker-card ${isLatest ? 'latest-target' : ''} ${isIncoming ? 'incoming' : 'outgoing'}">
-              ${forwardedLabelHtml}
-              ${quotedReplyHtml}
-              <div class="wa-sticker-media-wrapper js-open-media-lightbox" data-media-type="image" data-media-url="${stickerUrl}" data-media-title="Sticker de ${escapeHtml(m.sender_name)}">
-                <img src="${stickerUrl}" class="wa-sticker-img" alt="Sticker" loading="lazy" />
-              </div>
-              <div class="wa-sticker-meta-row">
-                <span class="wa-sticker-time-badge">
-                  <span>${m.time_label}</span>
-                  ${m.is_edited ? '<span class="chat-msg-edited-badge">editado</span>' : ''}
-                  ${!isIncoming ? renderDeliveryChecks(m.delivery_status) : ''}
-                </span>
-              </div>
-              ${actionsGroupHtml}
-            </div>
-          </div>
-        `;
-      }
-
-      if (isImage) {
-        const imageUrl = m.media_url || '';
-        const caption =
-          m.body &&
-          !m.body.startsWith('[Foto') &&
-          m.body !== '[Foto enviada]' &&
-          m.body !== 'null'
-            ? m.body
-            : '';
-        return `
-          <div class="chat-msg-row ${isIncoming ? 'incoming' : 'outgoing'} chat-image-msg-row ${highlightClass}" data-id="${m.id}" data-sender="${escapeHtml(m.sender_name)}" data-body="${escapeHtml(caption || 'Foto')}" data-media-type="image" data-media-url="${imageUrl}" data-is-incoming="${isIncoming}" data-is-deleted="${Boolean(m.is_deleted)}" data-is-edited="${Boolean(m.is_edited)}">
-            <div class="chat-swipe-indicator-reply">${svgIcon('cornerUpLeft', 16)}</div>
-            <div class="wa-standalone-image-card ${isLatest ? 'latest-target' : ''} ${isIncoming ? 'incoming' : 'outgoing'}">
-              ${forwardedLabelHtml}
-              ${quotedReplyHtml}
-              <div class="wa-image-media-wrapper js-open-media-lightbox" data-media-type="image" data-media-url="${imageUrl}" data-media-title="${escapeHtml(m.media_filename || 'Foto de WhatsApp')}">
-                <img src="${imageUrl}" alt="${escapeHtml(m.media_filename || 'Foto')}" class="wa-standalone-image-el" loading="lazy" />
-                <div class="wa-image-gradient-overlay">
-                  <span class="wa-image-time-stamp">${m.time_label}</span>
-                  ${m.is_edited ? '<span class="chat-msg-edited-badge">editado</span>' : ''}
-                  ${!isIncoming ? renderDeliveryChecks(m.delivery_status) : ''}
-                </div>
-              </div>
-              ${caption ? `<div class="wa-image-caption-text">${renderFormattedMessageText(caption)}</div>` : ''}
-              ${caption ? renderLinkPreviewCardsHtml(caption) : ''}
-              ${actionsGroupHtml}
-            </div>
-          </div>
-        `;
-      }
-
-      if (isVideo) {
-        const videoUrl = m.media_url || '';
-        const caption =
-          m.body &&
-          !m.body.startsWith('[Video') &&
-          m.body !== '[Video enviado]' &&
-          m.body !== 'null'
-            ? m.body
-            : '';
-        return `
-          <div class="chat-msg-row ${isIncoming ? 'incoming' : 'outgoing'} chat-video-msg-row ${highlightClass}" data-id="${m.id}" data-sender="${escapeHtml(m.sender_name)}" data-body="${escapeHtml(caption || 'Video')}" data-media-type="video" data-media-url="${videoUrl}" data-is-incoming="${isIncoming}" data-is-deleted="${Boolean(m.is_deleted)}" data-is-edited="${Boolean(m.is_edited)}">
-            <div class="chat-swipe-indicator-reply">${svgIcon('cornerUpLeft', 16)}</div>
-            <div class="wa-standalone-video-card ${isLatest ? 'latest-target' : ''} ${isIncoming ? 'incoming' : 'outgoing'}">
-              ${forwardedLabelHtml}
-              ${quotedReplyHtml}
-              <div class="wa-video-media-wrapper js-open-media-lightbox" data-media-type="video" data-media-url="${videoUrl}" data-media-title="${escapeHtml(m.media_filename || 'Video de WhatsApp')}">
-                <video src="${videoUrl}" preload="metadata" playsinline class="wa-standalone-video-el" style="max-height:260px;width:100%;object-fit:cover;border-radius:10px;background:#000;display:block;"></video>
-                <div class="wa-video-play-overlay">
-                  <span class="wa-video-center-btn" title="Reproducir en Visor Moderno">
-                    ${svgIcon('play', 26)}
-                  </span>
-                </div>
-                <div class="wa-video-gradient-overlay">
-                  <span class="wa-video-time-stamp">${m.time_label}</span>
-                  ${m.is_edited ? '<span class="chat-msg-edited-badge">editado</span>' : ''}
-                  ${!isIncoming ? renderDeliveryChecks(m.delivery_status) : ''}
-                </div>
-              </div>
-              ${caption ? `<div class="wa-video-caption-text">${renderFormattedMessageText(caption)}</div>` : ''}
-              ${caption ? renderLinkPreviewCardsHtml(caption) : ''}
-              ${actionsGroupHtml}
-            </div>
-          </div>
-        `;
-      }
-
-      // Mensaje estándar (no audio, no imagen standalone, no video standalone)
-      const cleanBody = m.body && m.body !== '[Audio enviado]' ? m.body : '';
-      const previewCardsHtml = cleanBody ? renderLinkPreviewCardsHtml(cleanBody) : '';
-      return `
-        <div class="chat-msg-row ${isIncoming ? 'incoming' : 'outgoing'} ${isChatbot ? 'is-chatbot' : ''} ${highlightClass}" data-id="${m.id}" data-sender="${escapeHtml(m.sender_name)}" data-body="${escapeHtml(cleanBody)}" data-media-type="${m.media_type || 'none'}" data-media-url="${m.media_url || ''}" data-is-incoming="${isIncoming}" data-is-deleted="${Boolean(m.is_deleted)}" data-is-edited="${Boolean(m.is_edited)}">
-          <div class="chat-swipe-indicator-reply">${svgIcon('cornerUpLeft', 16)}</div>
-          <div class="chat-msg-bubble ${isLatest ? 'latest-target' : ''}">
-            ${forwardedLabelHtml}
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;margin-bottom:0.25rem;font-size:0.7rem;opacity:0.82;">
-              <strong style="display:inline-flex;align-items:center;gap:0.3rem;">
-                ${isChatbot ? svgIcon('bot', 12) : m.sender_type === 'broadcast' ? svgIcon('megaphone', 12) : ''}
-                <span>${m.sender_name}</span>
-              </strong>
-              <span>${deliveryBadgeLabel(m.delivery_via)}</span>
-            </div>
-            ${quotedReplyHtml}
-            ${renderMessageMediaHtml(m)}
-            ${m.is_deleted ? `<div style="font-style:italic;opacity:0.72;display:flex;align-items:center;gap:0.35rem;">🚫 Este mensaje fue eliminado</div>` : (cleanBody ? `<div style="white-space:pre-wrap;word-break:break-word;">${renderFormattedMessageText(cleanBody)}</div>` : '')}
-            ${!m.is_deleted ? previewCardsHtml : ''}
-            <div class="chat-msg-footer-row">
-              <span class="chat-msg-time">${m.time_label}</span>
-              ${m.is_edited ? '<span class="chat-msg-edited-badge">editado</span>' : ''}
-              ${!isIncoming ? renderDeliveryChecks(m.delivery_status) : ''}
-            </div>
-            ${actionsGroupHtml}
-          </div>
-        </div>
-      `;
-    })
+    .map((m, idx) => renderSingleMessageHtml(m, idx === activeMessages.length - 1, sub.lastSentMessageId))
     .join('');
 
   const showNotifBanner =
@@ -821,56 +1188,6 @@ export function renderOmnichannelInboxModuleHtml(
 
   return `
     <div class="inbox-workspace-100vh">
-      <header class="inbox-compact-header">
-        <div class="inbox-header-title-box">
-          <h1 style="font-size:1.2rem;font-weight:700;margin:0;color:var(--text-primary);">Bandeja de mensajes</h1>
-        </div>
-
-        <!-- Menú Desplegable para PC con las Opciones de Bandeja -->
-        <div class="inbox-pc-dropdown-wrapper">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-inbox-pc-menu" style="gap:0.45rem;">
-            ${svgIcon('sliders', 14)}
-            <span>Opciones</span>
-            ${svgIcon('chevronDown', 11)}
-          </button>
-          <div class="inbox-pc-dropdown-menu" id="inbox-pc-dropdown-menu" style="display:none;">
-            <button type="button" class="inbox-dropdown-item js-opt-new-contact">
-              ${svgIcon('plus', 14)}
-              <span>Añadir contacto / Iniciar chat</span>
-            </button>
-            <button type="button" class="inbox-dropdown-item js-opt-sync-all">
-              ${svgIcon('refresh', 14)}
-              <span>Sincronizar Todas las Redes</span>
-            </button>
-            <button type="button" class="inbox-dropdown-item js-opt-sync-wa">
-              ${svgIcon('whatsapp', 14)}
-              <span>Sincronizar WhatsApp</span>
-            </button>
-            <button type="button" class="inbox-dropdown-item js-opt-sync-ig">
-              ${svgIcon('instagram', 14)}
-              <span>Sincronizar Instagram Direct</span>
-            </button>
-            <button type="button" class="inbox-dropdown-item js-opt-sync-fb">
-              ${svgIcon('facebook', 14)}
-              <span>Sincronizar Facebook</span>
-            </button>
-            <button type="button" class="inbox-dropdown-item js-opt-quick-replies">
-              ${svgIcon('zap', 14)}
-              <span>Respuestas Rápidas (/)</span>
-            </button>
-            <button type="button" class="inbox-dropdown-item js-opt-tags">
-              ${svgIcon('tag', 14)}
-              <span>Etiquetas</span>
-            </button>
-            <div class="inbox-dropdown-divider"></div>
-            <button type="button" class="inbox-dropdown-item js-opt-broadcast" style="color:var(--btn-bg);">
-              ${svgIcon('megaphone', 14)}
-              <strong>Mensaje Masivo</strong>
-            </button>
-          </div>
-        </div>
-      </header>
-
       ${
         showNotifBanner
           ? `
@@ -893,19 +1210,82 @@ export function renderOmnichannelInboxModuleHtml(
 
       ${renderWaSyncBanner(sub.waSync)}
 
-      <!-- Contenedor tipo WhatsApp Web compacto a 100dvh -->
+      <!-- Contenedor de tarjetas flotantes estilo moderno -->
       <div class="omnichannel-shell">
-        <!-- Columna Izquierda: Lista de Conversaciones, Filtros de Red y Filtro Minimalista de Etiquetas -->
+        <!-- Columna Izquierda: Lista de Conversaciones (Tarjeta redondeada independiente) -->
         <aside class="inbox-sidebar">
+          <div class="inbox-card-header">
+            <h2 class="inbox-card-title">Mensajes</h2>
+            <div class="inbox-card-actions">
+              <button
+                type="button"
+                class="inbox-icon-btn js-opt-sync-all"
+                title="${totalUnreadCount > 0 ? `${totalUnreadCount} mensajes sin leer • Sincronizar` : 'Sincronizar todas las redes'}"
+                aria-label="Sincronizar mensajes"
+              >
+                ${svgIcon('refresh', 16)}
+                ${totalUnreadCount > 0 ? `<span class="inbox-icon-badge">${totalUnreadCount > 99 ? '99+' : totalUnreadCount}</span>` : ''}
+              </button>
+              <div class="inbox-pc-dropdown-wrapper">
+                <button
+                  type="button"
+                  class="inbox-icon-btn"
+                  id="btn-inbox-pc-menu"
+                  title="Opciones de bandeja"
+                  aria-label="Opciones de bandeja"
+                >
+                  ${svgIcon('sliders', 16)}
+                </button>
+                <div class="inbox-pc-dropdown-menu m3-dropdown-menu" id="inbox-pc-dropdown-menu" style="display:none;">
+                  <button type="button" class="inbox-dropdown-item js-opt-new-contact">
+                    <span class="m3-dropdown-icon-pill">${svgIcon('plus', 14)}</span>
+                    <span>Añadir contacto / Iniciar chat</span>
+                  </button>
+                  <button type="button" class="inbox-dropdown-item js-opt-sync-all">
+                    <span class="m3-dropdown-icon-pill">${svgIcon('refresh', 14)}</span>
+                    <span>Sincronizar Todas las Redes</span>
+                  </button>
+                  <button type="button" class="inbox-dropdown-item js-opt-sync-wa">
+                    <span class="m3-dropdown-icon-pill is-wa">${filledBrandIcon('whatsapp', 14)}</span>
+                    <span>Sincronizar WhatsApp</span>
+                  </button>
+                  <button type="button" class="inbox-dropdown-item js-opt-sync-ig">
+                    <span class="m3-dropdown-icon-pill is-ig">${filledBrandIcon('instagram', 14)}</span>
+                    <span>Sincronizar Instagram Direct</span>
+                  </button>
+                  <button type="button" class="inbox-dropdown-item js-opt-sync-fb">
+                    <span class="m3-dropdown-icon-pill is-fb">${filledBrandIcon('facebook', 14)}</span>
+                    <span>Sincronizar Facebook</span>
+                  </button>
+                  <button type="button" class="inbox-dropdown-item js-opt-quick-replies">
+                    <span class="m3-dropdown-icon-pill">${svgIcon('zap', 14)}</span>
+                    <span>Respuestas Rápidas (/)</span>
+                  </button>
+                  <button type="button" class="inbox-dropdown-item js-opt-tags">
+                    <span class="m3-dropdown-icon-pill">${svgIcon('tag', 14)}</span>
+                    <span>Etiquetas</span>
+                  </button>
+                  <div class="inbox-dropdown-divider"></div>
+                  <button type="button" class="inbox-dropdown-item js-opt-broadcast" style="color:var(--widget-accent);">
+                    <span class="m3-dropdown-icon-pill is-accent">${svgIcon('megaphone', 14)}</span>
+                    <strong>Mensaje Masivo</strong>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="inbox-filter-bar">
-            <input
-              type="search"
-              id="inbox-search-input"
-              class="form-control"
-              placeholder="Buscar contacto, número, mensaje o etiqueta..."
-              value="${sub.searchQuery}"
-              style="padding:0.42rem 0.68rem;font-size:0.82rem;"
-            />
+            <div class="inbox-search-wrapper">
+              <span class="inbox-search-icon">${svgIcon('search', 14)}</span>
+              <input
+                type="search"
+                id="inbox-search-input"
+                class="inbox-search-input"
+                placeholder="Buscar contacto, número o etiqueta..."
+                value="${escapeHtml(sub.searchQuery)}"
+              />
+            </div>
             <div class="channel-pills-row" role="tablist" aria-label="Filtrar por canal de mensajería">
               ${(
                 [
@@ -925,43 +1305,64 @@ export function renderOmnichannelInboxModuleHtml(
                     title="${tab.label}"
                     aria-label="${tab.label}"
                   >
-                    ${filledBrandIcon(tab.id, 18)}
+                    ${filledBrandIcon(tab.id, 16)}
                   </button>
                 `
                 )
                 .join('')}
             </div>
 
-            <!-- Filtro rápido por Etiquetas Minimalistas -->
-            <div style="display:flex;align-items:center;gap:0.3rem;overflow-x:auto;padding-bottom:0.15rem;">
+            <!-- Filtro rápido por Etiquetas Material Design 3 -->
+            <div class="inbox-tags-scroller m3-inbox-tags-bar">
               <button
                 type="button"
-                class="tag-pill-minimal interactive ${!sub.tagFilter ? 'active-filter' : ''} js-filter-tag"
+                class="m3-inbox-filter-chip ${!sub.tagFilter ? 'active' : ''} js-filter-tag"
                 data-tag=""
-                style="--tag-color:var(--widget-accent);"
               >
-                <span>Todas (${sub.conversations.length})</span>
+                <span>Todas (${sub.conversations.length - archivedCount})</span>
               </button>
+              ${
+                archivedCount > 0
+                  ? `<button
+                      type="button"
+                      class="m3-inbox-filter-chip ${sub.tagFilter === '__archived__' ? 'active' : ''} js-filter-tag"
+                      data-tag="__archived__"
+                    >
+                      <span>Archivados (${archivedCount})</span>
+                    </button>`
+                  : ''
+              }
               ${sub.tags
-                .map((t) =>
-                  renderMinimalTagPill(
-                    t.name,
-                    sub.tags,
-                    `interactive ${sub.tagFilter.toLowerCase() === t.name.toLowerCase() ? 'active-filter' : ''} js-filter-tag`,
-                    `data-tag="${t.name}" role="button" tabindex="0"`
-                  )
-                )
+                .map((t) => {
+                  const isAct = sub.tagFilter.toLowerCase() === t.name.toLowerCase();
+                  return `
+                    <button
+                      type="button"
+                      class="m3-inbox-filter-chip ${isAct ? 'active' : ''} js-filter-tag"
+                      data-tag="${escapeHtml(t.name)}"
+                      style="--chip-color:${t.color || 'var(--widget-accent)'};"
+                    >
+                      <span class="m3-chip-dot"></span>
+                      <span>${escapeHtml(t.name)}</span>
+                    </button>
+                  `;
+                })
                 .join('')}
             </div>
           </div>
 
-          <div class="inbox-conversations-list">
+          <div class="inbox-conversations-list" id="inbox-conversations-list">
+            ${
+              filteredConvs.length > 0
+                ? `<div class="inbox-list-section-label">Todos los mensajes</div>`
+                : ''
+            }
             ${
               convListHtml ||
               (() => {
                 if (sub.channelFilter === 'facebook') {
                   if (!conn.fb_connected) {
-                    return `
+      return `
                       <div class="inbox-empty-channel-box">
                         <span class="empty-icon-circle fb">${svgIcon('facebook', 30)}</span>
                         <strong>Facebook no conectado</strong>
@@ -972,7 +1373,7 @@ export function renderOmnichannelInboxModuleHtml(
                       </div>
                     `;
                   }
-                  return `
+      return `
                     <div class="inbox-empty-channel-box">
                       <span class="empty-icon-circle fb">${svgIcon('facebook', 30)}</span>
                       <strong>Sin chats descargados</strong>
@@ -985,7 +1386,7 @@ export function renderOmnichannelInboxModuleHtml(
                 }
 
                 if (sub.channelFilter === 'instagram') {
-                  return `
+      return `
                     <div class="inbox-empty-channel-box">
                       <span class="empty-icon-circle ig">${svgIcon('instagram', 30)}</span>
                       <strong>${conn.ig_connected ? 'Sin mensajes de Instagram' : 'Instagram sin activar'}</strong>
@@ -1004,7 +1405,7 @@ export function renderOmnichannelInboxModuleHtml(
                 }
 
                 if (sub.channelFilter === 'tiktok') {
-                  return `
+      return `
                     <div class="inbox-empty-channel-box">
                       <span class="empty-icon-circle tt">${svgIcon('tiktok', 30)}</span>
                       <strong>${conn.tt_connected ? 'Sin mensajes de TikTok' : 'TikTok Business sin activar'}</strong>
@@ -1022,7 +1423,7 @@ export function renderOmnichannelInboxModuleHtml(
 
                 if (sub.channelFilter === 'whatsapp') {
                   if (conn.wa_qr_status !== 'connected') {
-                    return `
+      return `
                       <div class="inbox-empty-channel-box">
                         <span class="empty-icon-circle wa">${svgIcon('whatsapp', 30)}</span>
                         <strong>WhatsApp no vinculado</strong>
@@ -1033,7 +1434,7 @@ export function renderOmnichannelInboxModuleHtml(
                       </div>
                     `;
                   }
-                  return `
+      return `
                     <div class="inbox-empty-channel-box">
                       <span class="empty-icon-circle wa">${svgIcon('whatsapp', 30)}</span>
                       <strong>WhatsApp Vinculado y Activo</strong>
@@ -1050,7 +1451,7 @@ export function renderOmnichannelInboxModuleHtml(
                   `;
                 }
 
-                return `
+      return `
                   <div style="padding:3rem 1.25rem;text-align:center;color:var(--text-muted);font-size:0.84rem;display:flex;flex-direction:column;align-items:center;gap:0.6rem;">
                     <span style="opacity:0.5;">${svgIcon('messageSquare', 32)}</span>
                     <strong style="color:var(--text-primary);font-size:0.9rem;">Bandeja vacía</strong>
@@ -1068,34 +1469,30 @@ export function renderOmnichannelInboxModuleHtml(
             activeConv
               ? `
             <div class="chat-contact-bar">
-              <div style="display:flex;align-items:center;gap:0.55rem;min-width:0;">
+              <div class="chat-header-left-group">
                 <button type="button" class="chat-mobile-back-btn js-chat-back-to-list" title="Regresar a la lista de chats">
                   ${svgIcon('arrowLeft', 18)}
                 </button>
-                <div class="conv-avatar" style="background:${activeConv.avatar_color};width:36px;height:36px;font-size:0.82rem;">
-                  <span>${activeConv.contact_name.slice(0, 2).toUpperCase()}</span>
+                <div class="conv-avatar" style="background:${activeConv.avatar_color};width:38px;height:38px;font-size:0.84rem;">
+                  ${
+                    activeConv.avatar_url
+                      ? `<img src="${escapeHtml(activeConv.avatar_url)}" alt="${escapeHtml(activeConv.contact_name)}" class="conv-avatar-img" />`
+                      : `<span>${activeConv.contact_name.slice(0, 2).toUpperCase()}</span>`
+                  }
                   <span class="conv-channel-badge ch-${activeConv.channel}">
                     ${svgIcon(channelIconName(activeConv.channel), 10)}
                   </span>
                 </div>
-                <div style="min-width:0;">
-                  <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
-                    <strong style="font-size:0.92rem;">${activeConv.contact_name}</strong>
-                    <span style="font-size:0.74rem;color:var(--text-muted);">(${activeConv.contact_handle})</span>
-                    ${
-                      assignedUser
-                        ? `<span class="tag-pill-minimal" style="--tag-color:#10b981;" title="Agente responsable asignado">
-                            <span class="tag-dot"></span>
-                            <span>Agente: ${assignedUser.full_name.split(' ')[0]}</span>
-                          </span>`
-                        : ''
-                    }
+                <div class="chat-header-meta-col">
+                  <div class="chat-header-title-line">
+                    <strong class="chat-header-contact-name" title="${escapeHtml(activeConv.contact_name)}">${escapeHtml(activeConv.contact_name)}</strong>
+                    <span class="chat-header-contact-handle" title="${escapeHtml(activeConv.contact_handle)}">(${escapeHtml(activeConv.contact_handle)})</span>
                   </div>
-                  <div style="display:flex;align-items:center;gap:0.3rem;flex-wrap:wrap;margin-top:0.2rem;">
+                  <div class="chat-header-tags-line">
                     ${
                       activeConvTags.length > 0
                         ? activeConvTags.map((t) => renderMinimalTagPill(t, sub.tags)).join('')
-                        : `<span style="font-size:0.71rem;color:var(--text-muted);">Sin etiquetas asignadas</span>`
+                        : `<span style="font-size:0.71rem;color:var(--text-muted);white-space:nowrap;">Sin etiquetas asignadas</span>`
                     }
                   </div>
                 </div>
@@ -1104,28 +1501,67 @@ export function renderOmnichannelInboxModuleHtml(
               <div class="chat-contact-actions">
                 <button
                   type="button"
-                  class="chat-header-action-btn ${sub.sideDrawerTab === 'tags' ? 'active' : ''}"
-                  id="btn-toggle-side-drawer-tags"
-                  title="Etiquetas (${activeConvTags.length})"
-                  aria-label="Etiquetas de la conversación"
+                  class="cx-bot-toggle-pill ${activeConv.bot_enabled !== false ? 'is-on' : 'is-paused'}"
+                  id="btn-toggle-conv-bot"
+                  data-conv-id="${activeConv.id}"
+                  data-bot-enabled="${activeConv.bot_enabled !== false ? '1' : '0'}"
+                  title="${activeConv.bot_enabled !== false ? 'Bot activo — Clic para pausar y tomar control humano' : 'Bot pausado — Clic para reactivar el Bot'}"
                 >
-                  ${svgIcon('tag', 15)}
-                  <span class="chat-btn-label-desktop">Etiquetas (${activeConvTags.length})</span>
-                  ${activeConvTags.length > 0 ? `<span class="chat-btn-badge-mobile">${activeConvTags.length}</span>` : ''}
+                  ${svgIcon('bot', 14)}
+                  <span class="chat-btn-label-desktop">${activeConv.bot_enabled !== false ? 'Bot Activo' : 'Bot Pausado'}</span>
                 </button>
                 <button
                   type="button"
-                  class="chat-header-action-btn ${sub.sideDrawerTab === 'notes' ? 'active' : ''}"
-                  id="btn-toggle-side-drawer-notes"
-                  title="Notas Aparte (${activeNotes.length})"
-                  aria-label="Notas internas del cliente"
+                  class="m3-details-header-btn"
+                  id="btn-quick-create-ticket"
+                  data-conv-id="${activeConv.id}"
+                  title="Crear Ticket desde esta conversación"
                 >
-                  ${svgIcon('stickyNote', 15)}
-                  <span class="chat-btn-label-desktop">Notas Aparte (${activeNotes.length})</span>
-                  ${activeNotes.length > 0 ? `<span class="chat-btn-badge-mobile">${activeNotes.length}</span>` : ''}
+                  <span class="m3-details-icon-wrap">${svgIcon('ticket', 15)}</span>
+                  <span class="chat-btn-label-desktop">Ticket</span>
+                </button>
+                <button
+                  type="button"
+                  class="m3-details-header-btn ${sub.sideDrawerTab !== 'none' ? 'active' : ''}"
+                  id="btn-toggle-chat-details"
+                  title="Perfil, etiquetas, notas y galería"
+                  aria-label="Detalles del chat"
+                >
+                  <span class="m3-details-icon-wrap">${svgIcon('sliders', 15)}</span>
+                  <span class="chat-btn-label-desktop">Detalles</span>
+                  ${
+                    activeConvTags.length + activeNotes.length > 0
+                      ? `<span class="m3-header-count-pill">${activeConvTags.length + activeNotes.length}</span>`
+                      : ''
+                  }
                 </button>
               </div>
             </div>
+
+            ${(() => {
+              const pinnedMsgs = activeMessages.filter((pm) => Boolean(pm.is_pinned) && !pm.is_deleted);
+              if (pinnedMsgs.length === 0) return '';
+              const latestPinned = pinnedMsgs[pinnedMsgs.length - 1];
+              const pinPreview = latestPinned.body || (latestPinned.media_type && latestPinned.media_type !== 'none' ? `[${mediaTypeLabel(latestPinned.media_type)}]` : 'Mensaje fijado');
+      return `
+                <div class="m3-pinned-banner js-jump-to-reply" data-target-id="${latestPinned.id}" title="Ir al mensaje fijado">
+                  <span class="m3-pinned-banner-icon">${svgIcon('pin', 14)}</span>
+                  <div class="m3-pinned-banner-text">
+                    <strong>Mensaje fijado${pinnedMsgs.length > 1 ? ` (${pinnedMsgs.length})` : ''}</strong>
+                    <span>${escapeHtml(pinPreview)}</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="m3-pinned-unpin-btn js-pin-msg"
+                    data-id="${latestPinned.id}"
+                    title="Desfijar mensaje"
+                    onclick="event.stopPropagation();"
+                  >
+                    ${svgIcon('close', 13)}
+                  </button>
+                </div>
+              `;
+            })()}
 
             <!-- Cuerpo dividido: Mensajes + Drawer Lateral (Notas Aparte / Etiquetas) -->
             <div class="chat-body-split">
@@ -1157,10 +1593,24 @@ export function renderOmnichannelInboxModuleHtml(
                     <div class="slash-command-list" id="slash-command-list"></div>
                   </div>
 
+                  <!-- Pestaña de Persona Asignada arriba del compositor (PC y Móvil) -->
+                  <div class="m3-composer-assigned-bar">
+                    <button type="button" class="m3-assigned-pill-btn js-open-profile-tab" title="Ver o cambiar agente asignado">
+                      <span class="m3-assigned-dot ${assignedUser ? 'is-assigned' : ''}"></span>
+                      <span class="m3-assigned-label">
+                        ${
+                          assignedUser
+                            ? `Asignado a: <strong>${escapeHtml(assignedUser.full_name)}</strong>`
+                            : `Sin agente asignado · <span>Asignar</span>`
+                        }
+                      </span>
+                    </button>
+                  </div>
+
                   ${
                     sub.replyingTo
                       ? `
-                    <div class="chat-reply-preview-bar">
+                    <div class="chat-reply-preview-bar m3-reply-preview-card">
                       ${
                         sub.replyingTo.media_url && (sub.replyingTo.media_type === 'image' || !sub.replyingTo.media_type || sub.replyingTo.media_type === 'none')
                           ? `
@@ -1190,18 +1640,16 @@ export function renderOmnichannelInboxModuleHtml(
                   ${
                     sub.pendingAttachment
                       ? `
-                    <div class="composer-media-preview-bar">
-                      <div style="display:flex;align-items:center;gap:0.5rem;overflow:hidden;">
-                        <span class="tag-pill-minimal" style="--tag-color:var(--widget-accent);">
-                          ${svgIcon(mediaTypeIcon(sub.pendingAttachment.media_type), 12)}
-                          <span>${mediaTypeLabel(sub.pendingAttachment.media_type)} listo para enviar</span>
-                        </span>
-                        <strong style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                          ${sub.pendingAttachment.media_filename}
-                        </strong>
+                    <div class="m3-pending-attachment-card">
+                      <div class="m3-pending-att-icon">
+                        ${svgIcon(mediaTypeIcon(sub.pendingAttachment.media_type), 18)}
                       </div>
-                      <button type="button" class="btn btn-secondary btn-sm" id="btn-clear-pending-media" style="padding:0.15rem 0.45rem;">
-                        ${svgIcon('close', 13)}
+                      <div class="m3-pending-att-info">
+                        <strong class="m3-pending-att-name">${escapeHtml(sub.pendingAttachment.media_filename)}</strong>
+                        <span class="m3-pending-att-sub">${mediaTypeLabel(sub.pendingAttachment.media_type)} listo para enviar</span>
+                      </div>
+                      <button type="button" class="m3-pending-att-remove" id="btn-clear-pending-media" title="Quitar archivo">
+                        ${svgIcon('close', 14)}
                         <span>Quitar</span>
                       </button>
                     </div>
@@ -1212,6 +1660,86 @@ export function renderOmnichannelInboxModuleHtml(
                   <!-- Barra Flotante de Vista Previa Open Graph en el Compositor (Estilo WhatsApp) -->
                   <div id="composer-link-preview-box" class="composer-link-preview-box" style="display:none;"></div>
 
+                  <!-- Menú Card Desplegable de Adjuntos (Cámara, Imagen/Video, Documento, Ubicación) -->
+                  <div class="m3-attach-card-menu" id="m3-attach-card-menu" style="display:none;">
+                    <button type="button" class="m3-attach-card-item js-attach-opt-camera">
+                      <span class="m3-attach-card-icon is-cam">${svgIcon('camera', 17)}</span>
+                      <div class="m3-attach-card-text">
+                        <strong>Cámara</strong>
+                        <span>Tomar foto en vivo</span>
+                      </div>
+                    </button>
+                    <button type="button" class="m3-attach-card-item js-attach-opt-media">
+                      <span class="m3-attach-card-icon is-media">${svgIcon('image', 17)}</span>
+                      <div class="m3-attach-card-text">
+                        <strong>Imagen o Video</strong>
+                        <span>Desde tu galería</span>
+                      </div>
+                    </button>
+                    <button type="button" class="m3-attach-card-item js-attach-opt-doc">
+                      <span class="m3-attach-card-icon is-doc">${svgIcon('fileText', 17)}</span>
+                      <div class="m3-attach-card-text">
+                        <strong>Documento</strong>
+                        <span>PDF, Word, Excel, ZIP</span>
+                      </div>
+                    </button>
+                    <button type="button" class="m3-attach-card-item js-attach-opt-location">
+                      <span class="m3-attach-card-icon is-loc">${svgIcon('mapPin', 17)}</span>
+                      <div class="m3-attach-card-text">
+                        <strong>Ubicación</strong>
+                        <span>Enviar mapa y coordenadas</span>
+                      </div>
+                    </button>
+                  </div>
+
+                  <!-- Burbuja flotante de formato al seleccionar texto en el compositor -->
+                  <div class="m3-format-bubble" id="m3-format-bubble" style="display:none;" role="toolbar" aria-label="Estilos de texto">
+                    <button type="button" class="m3-fmt-btn js-apply-text-fmt" data-fmt="paragraph" title="Párrafo / Cita (> texto)">
+                      <span>¶</span>
+                    </button>
+                    <button type="button" class="m3-fmt-btn js-apply-text-fmt" data-fmt="bold" title="Negrita (*texto*)">
+                      <strong>B</strong>
+                    </button>
+                    <button type="button" class="m3-fmt-btn js-apply-text-fmt" data-fmt="italic" title="Cursiva (_texto_)">
+                      <em>I</em>
+                    </button>
+                    <button type="button" class="m3-fmt-btn js-apply-text-fmt" data-fmt="strike" title="Tachado (~texto~)">
+                      <s>S</s>
+                    </button>
+                    <button type="button" class="m3-fmt-btn js-apply-text-fmt" data-fmt="list" title="Lista con viñetas (- texto)">
+                      <span>•≡</span>
+                    </button>
+                    <button type="button" class="m3-fmt-btn js-apply-text-fmt" data-fmt="code" title="Código (\`código\`)">
+                      <code>&lt;/&gt;</code>
+                    </button>
+                  </div>
+
+                  <!-- Galería de Emoticones estilo iOS y Stickers -->
+                  <div class="m3-ios-emoji-popover" id="m3-ios-emoji-popover" style="display:none;">
+                    <div class="m3-ios-emoji-header">
+                      <button type="button" class="m3-ios-seg-btn active js-ios-picker-tab" data-picker-tab="emojis">Emojis iOS</button>
+                      <button type="button" class="m3-ios-seg-btn js-ios-picker-tab" data-picker-tab="stickers">Stickers</button>
+                    </div>
+                    <div class="m3-ios-emoji-body" id="m3-ios-emoji-body"></div>
+                  </div>
+
+                  ${
+                    isLockedByOtherAgent
+                      ? `
+                    <div class="m3-composer-locked-card" role="status">
+                      <div class="m3-locked-icon-box">
+                        ${svgIcon('lock', 18)}
+                      </div>
+                      <div class="m3-locked-text-col">
+                        <strong>Chat asignado a ${escapeHtml(assignedUser?.full_name || 'otro agente')}</strong>
+                        <span>Solo el agente responsable puede enviar mensajes en esta conversación.</span>
+                      </div>
+                      <button type="button" class="m3-locked-reassign-btn js-open-profile-tab">
+                        <span>Reasignar</span>
+                      </button>
+                    </div>
+                  `
+                      : `
                   <form id="chat-composer-form" class="chat-composer-form">
                     <input
                       type="file"
@@ -1221,13 +1749,21 @@ export function renderOmnichannelInboxModuleHtml(
                     />
                     <button
                       type="button"
-                      class="btn btn-secondary btn-sm"
+                      class="m3-composer-tool-btn"
                       id="btn-attach-media-file"
-                      title="Adjuntar Foto, Video, Audio o Documento para enviar a WhatsApp"
-                      style="height:42px;width:42px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;flex-shrink:0;"
+                      title="Adjuntar cámara, imagen, video, documento o ubicación"
                       ${canCreate ? '' : 'disabled'}
                     >
                       ${svgIcon('paperclip', 18)}
+                    </button>
+                    <button
+                      type="button"
+                      class="m3-composer-tool-btn"
+                      id="btn-composer-emoji-picker"
+                      title="Emojis estilo iOS y Stickers"
+                      ${canCreate ? '' : 'disabled'}
+                    >
+                      ${svgIcon('smile', 18)}
                     </button>
 
                     <label for="chat-composer-input" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);">
@@ -1257,255 +1793,456 @@ export function renderOmnichannelInboxModuleHtml(
                       </span>
                     </button>
                   </form>
+                  `
+                  }
                 </div>
               </div>
 
               ${
-                sub.sideDrawerTab === 'notes'
-                  ? `
-                <!-- BACKDROP TÁCTIL MÓVIL Y PANEL BOTTOM SHEET: NOTAS APARTE -->
-                <div class="chat-side-drawer-backdrop" id="chat-side-drawer-backdrop" title="Tocar para cerrar"></div>
-                <aside class="chat-side-drawer open" aria-label="Notas internas de la conversación">
-                  <div class="chat-side-drawer-handle"></div>
-                  <div class="chat-side-drawer-header">
-                    <strong style="font-size:0.88rem;display:inline-flex;align-items:center;gap:0.4rem;">
-                      ${svgIcon('stickyNote', 15)}
-                      <span>Notas Aparte del Cliente</span>
-                    </strong>
-                    <button type="button" class="btn btn-secondary btn-sm" id="btn-close-side-drawer" style="padding:0.25rem 0.5rem;" title="Cerrar">
-                      ${svgIcon('close', 13)}
-                    </button>
-                  </div>
-                  <div class="chat-side-drawer-body">
-                    <form id="form-add-conv-note" style="display:flex;flex-direction:column;gap:0.45rem;">
-                      <textarea
-                        id="new-conv-note-input"
-                        class="form-control"
-                        rows="3"
-                        placeholder="Escriba una nota interna privada sobre este cliente o acuerdo..."
-                        style="font-size:0.8rem;"
-                        required
-                      ></textarea>
-                      <button type="submit" class="btn btn-primary btn-sm" style="align-self:flex-end;">
-                        ${svgIcon('plus', 13)}
-                        <span>Guardar Nota</span>
-                      </button>
-                    </form>
+                sub.sideDrawerTab !== 'none'
+                  ? (() => {
+                      const drawerTab =
+                        sub.sideDrawerTab === 'gallery' || sub.sideDrawerTab === 'soon'
+                          ? sub.sideDrawerTab
+                          : 'profile';
+                      const gFilter = sub.galleryFilter || 'all';
+                      const mediaMsgs = activeMessages.filter(
+                        (mm) =>
+                          !mm.is_deleted &&
+                          mm.media_url &&
+                          (mm.media_type === 'image' || mm.media_type === 'video' || mm.media_type === 'document')
+                      );
+                      const filteredGallery =
+                        gFilter === 'all'
+                          ? mediaMsgs
+                          : mediaMsgs.filter((mm) => mm.media_type === gFilter);
+                      const visualItems = filteredGallery.filter(
+                        (mm) => mm.media_type === 'image' || mm.media_type === 'video'
+                      );
+                      const docItems = filteredGallery.filter((mm) => mm.media_type === 'document');
 
-                    <div style="display:flex;flex-direction:column;gap:0.6rem;margin-top:0.25rem;">
-                      ${
-                        activeNotes.length > 0
-                          ? activeNotes
-                              .map(
-                                (n) => `
-                              <div class="note-card-item">
-                                <div style="display:flex;align-items:center;justify-content:space-between;gap:0.4rem;font-size:0.69rem;color:var(--text-muted);">
-                                  <strong>${n.author_name}</strong>
-                                  <div style="display:inline-flex;align-items:center;gap:0.25rem;">
-                                    <button type="button" class="btn btn-secondary btn-sm js-edit-conv-note" data-note-id="${n.id}" style="padding:0.1rem 0.3rem;" title="Editar nota">
-                                      ${svgIcon('edit', 11)}
-                                    </button>
-                                    <button type="button" class="btn btn-danger btn-sm js-delete-conv-note" data-note-id="${n.id}" style="padding:0.1rem 0.3rem;" title="Eliminar nota">
-                                      ${svgIcon('trash', 11)}
-                                    </button>
-                                  </div>
-                                </div>
-                                <div style="font-size:0.8rem;color:var(--text-primary);white-space:pre-wrap;line-height:1.4;">${n.content}</div>
-                              </div>
-                            `
-                              )
-                              .join('')
-                          : `<p style="font-size:0.78rem;color:var(--text-muted);text-align:center;padding:1rem 0;">Aún no hay notas internas para este chat.</p>`
-                      }
-                    </div>
-                  </div>
-                </aside>
-              `
-                  : sub.sideDrawerTab === 'tags'
-                  ? `
-                <!-- BACKDROP TÁCTIL MÓVIL Y PANEL BOTTOM SHEET: ETIQUETAS Y ASIGNACIÓN -->
+      return `
+                <!-- BACKDROP Y OFFCANVAS MATERIAL DESIGN 3 CON 3 PESTAÑAS -->
                 <div class="chat-side-drawer-backdrop" id="chat-side-drawer-backdrop" title="Tocar para cerrar"></div>
-                <aside class="chat-side-drawer open" aria-label="Etiquetas del chat y usuario">
+                <aside class="chat-side-drawer m3-offcanvas open" aria-label="Detalles del contacto">
                   <div class="chat-side-drawer-handle"></div>
                   <div class="chat-side-drawer-header">
-                    <strong style="font-size:0.88rem;display:inline-flex;align-items:center;gap:0.4rem;">
-                      ${svgIcon('tag', 15)}
-                      <span>Etiquetas y Asignación</span>
+                    <strong class="m3-drawer-title">
+                      ${svgIcon('info', 16)}
+                      <span>Detalles del chat</span>
                     </strong>
-                    <button type="button" class="btn btn-secondary btn-sm" id="btn-close-side-drawer" style="padding:0.25rem 0.5rem;" title="Cerrar">
-                      ${svgIcon('close', 13)}
+                    <button type="button" class="m3-icon-close-btn" id="btn-close-side-drawer" title="Cerrar">
+                      ${svgIcon('close', 15)}
                     </button>
                   </div>
-                  <div class="chat-side-drawer-body">
-                    <div>
-                      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.45rem;">
-                        <span style="font-size:0.74rem;font-weight:700;text-transform:uppercase;color:var(--text-muted);">
-                          Etiquetas de este Chat
-                        </span>
-                        <button type="button" class="btn btn-secondary btn-sm" id="btn-drawer-open-tag-crud" style="padding:0.15rem 0.45rem;font-size:0.7rem;">
-                          ${svgIcon('plus', 11)}
-                          <span>Crear / Editar</span>
+
+                  <!-- M3 3-Tab Navigation Bar -->
+                  <div class="m3-drawer-tabs" role="tablist">
+                    <button
+                      type="button"
+                      class="m3-drawer-tab ${drawerTab === 'profile' ? 'active' : ''} js-switch-drawer-tab"
+                      data-tab="profile"
+                      role="tab"
+                    >
+                      ${svgIcon('user', 14)}
+                      <span>Perfil</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="m3-drawer-tab ${drawerTab === 'gallery' ? 'active' : ''} js-switch-drawer-tab"
+                      data-tab="gallery"
+                      role="tab"
+                    >
+                      ${svgIcon('image', 14)}
+                      <span>Galería</span>
+                      ${mediaMsgs.length > 0 ? `<span class="m3-tab-badge">${mediaMsgs.length}</span>` : ''}
+                    </button>
+                    <button
+                      type="button"
+                      class="m3-drawer-tab ${drawerTab === 'soon' ? 'active' : ''} js-switch-drawer-tab"
+                      data-tab="soon"
+                      role="tab"
+                    >
+                      ${svgIcon('sparkles', 14)}
+                      <span>Próximamente</span>
+                    </button>
+                  </div>
+
+                  <div class="chat-side-drawer-body m3-drawer-scroll m3-tab-pane-anim" data-active-tab="${drawerTab}">
+                    ${
+                      drawerTab === 'profile'
+                        ? `
+                      <!-- SECCIÓN 1: PERFIL Y GUARDAR CONTACTO CON FOTO -->
+                      <form id="form-save-contact-profile" class="m3-drawer-section">
+                        <div class="m3-profile-avatar-header">
+                          <label for="profile-avatar-file-input" class="m3-profile-avatar-picker" title="Cambiar foto del contacto">
+                            <div class="m3-profile-avatar-circle" style="background:${activeConv.avatar_color};">
+                              ${
+                                activeConv.avatar_url
+                                  ? `<img src="${escapeHtml(activeConv.avatar_url)}" alt="${escapeHtml(activeConv.contact_name)}" id="profile-avatar-preview-img" />`
+                                  : `<span id="profile-avatar-initials">${activeConv.contact_name.slice(0, 2).toUpperCase()}</span>`
+                              }
+                            </div>
+                            <span class="m3-profile-avatar-cam">${svgIcon('camera', 13)}</span>
+                            <input type="file" id="profile-avatar-file-input" accept="image/*" style="display:none;" />
+                            <input type="hidden" id="profile-avatar-url-hidden" value="${escapeHtml(activeConv.avatar_url || '')}" />
+                          </label>
+                          <div class="m3-profile-channel-meta">
+                            <span class="m3-channel-pill-chip">${svgIcon(channelIconName(activeConv.channel), 12)} ${channelLabel(activeConv.channel)}</span>
+                            <span style="font-size:0.72rem;color:var(--text-muted);">Toca la foto para actualizarla</span>
+                          </div>
+                        </div>
+
+                        <div class="m3-field-group">
+                          <label class="m3-field-label" for="profile-contact-name">Nombre del contacto</label>
+                          <input
+                            type="text"
+                            id="profile-contact-name"
+                            class="form-control m3-input"
+                            value="${escapeHtml(activeConv.contact_name)}"
+                            placeholder="Nombre completo"
+                            required
+                          />
+                        </div>
+
+                        <div class="m3-field-group">
+                          <label class="m3-field-label" for="profile-contact-handle">Teléfono o usuario</label>
+                          <input
+                            type="text"
+                            id="profile-contact-handle"
+                            class="form-control m3-input"
+                            value="${escapeHtml(activeConv.contact_handle)}"
+                            placeholder="+51 999 000 000 o @usuario"
+                          />
+                        </div>
+
+                        <button type="submit" class="btn btn-primary btn-sm" id="btn-save-contact-profile" style="width:100%;">
+                          ${svgIcon('save', 14)}
+                          <span>Guardar contacto</span>
                         </button>
-                      </div>
-                      <p style="font-size:0.74rem;color:var(--text-muted);margin-bottom:0.55rem;">
-                        Toque una etiqueta para asignarla o quitarla de <strong>${activeConv.contact_name}</strong>:
-                      </p>
-                      <div style="display:flex;flex-wrap:wrap;gap:0.38rem;">
-                        ${sub.tags
-                          .map((t) => {
-                            const hasTag = activeConvTags.some(
-                              (ct) => ct.toLowerCase() === t.name.toLowerCase()
-                            );
-                            return renderMinimalTagPill(
-                              t.name,
-                              sub.tags,
-                              `interactive ${hasTag ? 'active-filter' : ''} js-toggle-conv-tag`,
-                              `data-tag-name="${t.name}" role="button" tabindex="0"`
-                            );
-                          })
-                          .join('')}
-                      </div>
-                    </div>
+                      </form>
 
-                    <div style="padding-top:0.75rem;border-top:1px dashed var(--widget-border);">
-                      <label class="form-label" for="conv-assigned-user-select" style="font-size:0.74rem;text-transform:uppercase;color:var(--text-muted);">
-                        Usuario / Agente Responsable del Chat
-                      </label>
-                      <select id="conv-assigned-user-select" class="form-select" style="margin-top:0.35rem;font-size:0.8rem;padding:0.4rem 0.6rem;">
-                        <option value="">— Sin agente asignado —</option>
-                        ${sub.users
+                      <!-- SECCIÓN 2: ETIQUETAS Y ASIGNACIÓN -->
+                      <div class="m3-drawer-section">
+                        <div class="m3-section-header">
+                          <span class="m3-section-title">${svgIcon('tag', 13)} Etiquetas</span>
+                          <button type="button" class="btn btn-secondary btn-sm" id="btn-drawer-open-tag-crud" style="padding:0.2rem 0.6rem;font-size:0.72rem;">
+                            ${svgIcon('plus', 11)}
+                            <span>Gestionar</span>
+                          </button>
+                        </div>
+                        <div style="display:flex;flex-wrap:wrap;gap:0.38rem;">
+                          ${
+                            sub.tags.length > 0
+                              ? sub.tags
+                                  .map((t) => {
+                                    const hasTag = activeConvTags.some(
+                                      (ct) => ct.toLowerCase() === t.name.toLowerCase()
+                                    );
+                                    return renderMinimalTagPill(
+                                      t.name,
+                                      sub.tags,
+                                      `interactive ${hasTag ? 'active-filter' : ''} js-toggle-conv-tag`,
+                                      `data-tag-name="${t.name}" role="button" tabindex="0"`
+                                    );
+                                  })
+                                  .join('')
+                              : `<span style="font-size:0.74rem;color:var(--text-muted);">No hay etiquetas creadas aún.</span>`
+                          }
+                        </div>
+
+                        <div style="margin-top:0.75rem;">
+                          <label class="m3-field-label" for="conv-assigned-user-select">Agente responsable</label>
+                          <select id="conv-assigned-user-select" class="form-select m3-input" style="margin-top:0.25rem;font-size:0.8rem;padding:0.42rem 0.65rem;">
+                            <option value="">— Sin agente asignado —</option>
+                            ${sub.users
+                              .map(
+                                (u) =>
+                                  `<option value="${u.id}" ${activeConv.assigned_user_id === u.id ? 'selected' : ''}>${u.full_name} (${u.role_name || 'Agente'})</option>`
+                              )
+                              .join('')}
+                          </select>
+                        </div>
+                      </div>
+
+                      <!-- SECCIÓN 3: NOTAS INTERNAS -->
+                      <div class="m3-drawer-section">
+                        <div class="m3-section-header">
+                          <span class="m3-section-title">${svgIcon('stickyNote', 13)} Notas (${activeNotes.length})</span>
+                        </div>
+                        <form id="form-add-conv-note" style="display:flex;flex-direction:column;gap:0.45rem;">
+                          <textarea
+                            id="new-conv-note-input"
+                            class="form-control m3-input"
+                            rows="2"
+                            placeholder="Añadir nota interna privada..."
+                            style="font-size:0.8rem;"
+                            required
+                          ></textarea>
+                          <button type="submit" class="btn btn-secondary btn-sm" style="align-self:flex-end;">
+                            ${svgIcon('plus', 13)}
+                            <span>Guardar nota</span>
+                          </button>
+                        </form>
+
+                        <div style="display:flex;flex-direction:column;gap:0.5rem;margin-top:0.5rem;">
+                          ${
+                            activeNotes.length > 0
+                              ? activeNotes
+                                  .map(
+                                    (n) => `
+                                  <div class="note-card-item m3-note-card">
+                                    <div style="display:flex;align-items:center;justify-content:space-between;gap:0.4rem;font-size:0.69rem;color:var(--text-muted);">
+                                      <strong>${n.author_name}</strong>
+                                      <div style="display:inline-flex;align-items:center;gap:0.25rem;">
+                                        <button type="button" class="btn btn-secondary btn-sm js-edit-conv-note" data-note-id="${n.id}" style="padding:0.12rem 0.35rem;" title="Editar nota">
+                                          ${svgIcon('edit', 11)}
+                                        </button>
+                                        <button type="button" class="btn btn-danger btn-sm js-delete-conv-note" data-note-id="${n.id}" style="padding:0.12rem 0.35rem;" title="Eliminar nota">
+                                          ${svgIcon('trash', 11)}
+                                        </button>
+                                      </div>
+                                    </div>
+                                    <div style="font-size:0.8rem;color:var(--text-primary);white-space:pre-wrap;line-height:1.4;">${n.content}</div>
+                                  </div>
+                                `
+                                  )
+                                  .join('')
+                              : `<p style="font-size:0.76rem;color:var(--text-muted);text-align:center;padding:0.5rem 0;margin:0;">Sin notas registradas en este chat.</p>`
+                          }
+                        </div>
+                      </div>
+                    `
+                        : drawerTab === 'gallery'
+                        ? `
+                      <!-- PESTAÑA 2: GALERÍA (IMÁGENES, VIDEOS Y DOCUMENTOS) -->
+                      <div class="m3-gallery-filters">
+                        ${(
+                          [
+                            { id: 'all', label: 'Todo' },
+                            { id: 'image', label: 'Imágenes' },
+                            { id: 'video', label: 'Videos' },
+                            { id: 'document', label: 'Docs' },
+                          ] as const
+                        )
                           .map(
-                            (u) =>
-                              `<option value="${u.id}" ${activeConv.assigned_user_id === u.id ? 'selected' : ''}>${u.full_name} (${u.role_name || 'Agente'})</option>`
+                            (gf) => `
+                          <button type="button" class="m3-filter-chip ${gFilter === gf.id ? 'active' : ''} js-gallery-filter" data-filter="${gf.id}">
+                            ${gf.label}
+                          </button>
+                        `
                           )
                           .join('')}
-                      </select>
-                    </div>
-
-                    <div style="padding-top:0.75rem;border-top:1px dashed var(--widget-border);">
-                      <span style="font-size:0.74rem;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:0.45rem;">
-                        Etiquetas por Usuario del Equipo
-                      </span>
-                      <div style="display:flex;flex-direction:column;gap:0.65rem;">
-                        ${sub.users
-                          .map((u) => {
-                            const uTags = parseTagsJson(u.tags_json);
-                            return `
-                              <div style="padding:0.55rem 0.65rem;border-radius:0.65rem;background:var(--page-bg);border:1px solid var(--widget-border);">
-                                <div style="display:flex;align-items:center;justify-content:space-between;gap:0.4rem;margin-bottom:0.35rem;">
-                                  <strong style="font-size:0.78rem;">${u.full_name}</strong>
-                                  <button type="button" class="btn btn-secondary btn-sm js-manage-user-tags" data-user-id="${u.id}" style="padding:0.1rem 0.4rem;font-size:0.68rem;">
-                                    ${svgIcon('tag', 10)}
-                                    <span>Asignar</span>
-                                  </button>
-                                </div>
-                                <div style="display:flex;flex-wrap:wrap;gap:0.25rem;">
-                                  ${
-                                    uTags.length > 0
-                                      ? uTags.map((ut) => renderMinimalTagPill(ut, sub.tags)).join('')
-                                      : `<span style="font-size:0.7rem;color:var(--text-muted);">Sin etiquetas</span>`
-                                  }
-                                </div>
-                              </div>
-                            `;
-                          })
-                          .join('')}
                       </div>
-                    </div>
+
+                      ${
+                        filteredGallery.length === 0
+                          ? `
+                        <div class="m3-empty-tab-box">
+                          <div class="m3-empty-tab-icon">${svgIcon('folder', 26)}</div>
+                          <strong>Galería vacía</strong>
+                          <p>No hay ${gFilter === 'all' ? 'imágenes, videos ni documentos' : gFilter === 'image' ? 'imágenes' : gFilter === 'video' ? 'videos' : 'documentos'} compartidos en esta conversación.</p>
+                        </div>
+                      `
+                          : `
+                        ${
+                          visualItems.length > 0
+                            ? `
+                          <div class="m3-gallery-grid">
+                            ${visualItems
+                              .map((item) =>
+                                item.media_type === 'image'
+                                  ? `
+                                <button
+                                  type="button"
+                                  class="m3-gallery-thumb js-open-media-lightbox"
+                                  data-media-type="image"
+                                  data-media-url="${item.media_url}"
+                                  data-media-title="${escapeHtml(item.media_filename || 'Imagen')}"
+                                  title="Ver imagen"
+                                >
+                                  <img src="${item.media_url}" alt="${escapeHtml(item.media_filename || 'Imagen')}" loading="lazy" />
+                                </button>
+                              `
+                                  : `
+                                <button
+                                  type="button"
+                                  class="m3-gallery-thumb is-video js-open-media-lightbox"
+                                  data-media-type="video"
+                                  data-media-url="${item.media_url}"
+                                  data-media-title="${escapeHtml(item.media_filename || 'Video')}"
+                                  title="Reproducir video"
+                                >
+                                  <video src="${item.media_url}" preload="metadata"></video>
+                                  <span class="m3-gallery-video-play">${svgIcon('play', 16)}</span>
+                                </button>
+                              `
+                              )
+                              .join('')}
+                          </div>
+                        `
+                            : ''
+                        }
+
+                        ${
+                          docItems.length > 0
+                            ? `
+                          <div class="m3-gallery-docs-list">
+                            ${docItems
+                              .map((doc) => {
+                                const fname = doc.media_filename || 'Documento';
+      return `
+                                <div class="m3-doc-card js-open-media-lightbox" data-media-type="document" data-media-url="${doc.media_url}" data-media-title="${escapeHtml(fname)}">
+                                  <div class="m3-doc-icon-box">${svgIcon('fileText', 18)}</div>
+                                  <div class="m3-doc-info">
+                                    <strong class="m3-doc-title">${escapeHtml(fname)}</strong>
+                                    <span class="m3-doc-meta">${doc.time_label}</span>
+                                  </div>
+                                  <a href="${doc.media_url}" download="${escapeHtml(fname)}" class="m3-doc-download-btn" title="Descargar" onclick="event.stopPropagation();">
+                                    ${svgIcon('download', 15)}
+                                  </a>
+                                </div>
+                              `;
+                              })
+                              .join('')}
+                          </div>
+                        `
+                            : ''
+                        }
+                      `
+                      }
+                    `
+                        : `
+                      <!-- PESTAÑA 3: PRÓXIMAMENTE -->
+                      <div class="m3-empty-tab-box m3-soon-box">
+                        <div class="m3-empty-tab-icon">${svgIcon('sparkles', 28)}</div>
+                        <strong>Próximamente</strong>
+                        <p>Aquí podrás ver el historial de pedidos, cotizaciones, automatizaciones IA y actividad CRM vinculada a este contacto.</p>
+                        <span class="m3-channel-pill-chip">Material Design 3 · En desarrollo</span>
+                      </div>
+                    `
+                    }
                   </div>
                 </aside>
-              `
+              `;
+                    })()
                   : ''
               }
             </div>
           `
               : `
               <div class="inbox-welcome-screen">
-                <div class="inbox-welcome-illustration">
-                  <div class="inbox-welcome-icon-circle">
+                <div class="m3-welcome-card">
+                  <div class="m3-welcome-hero-row">
+                    <div class="inbox-welcome-illustration">
+                      <div class="inbox-welcome-icon-circle">
+                        ${
+                          sub.channelFilter === 'facebook'
+                            ? svgIcon('facebook', 38)
+                            : sub.channelFilter === 'instagram'
+                            ? svgIcon('instagram', 38)
+                            : sub.channelFilter === 'tiktok'
+                            ? svgIcon('tiktok', 38)
+                            : svgIcon('messageSquare', 38)
+                        }
+                      </div>
+                      <div class="inbox-welcome-badge">
+                        ${svgIcon('check', 13)}
+                      </div>
+                    </div>
+                    <span class="m3-welcome-status-chip">
+                      <span class="m3-assigned-dot is-assigned"></span>
+                      <span>Omnicanal activo</span>
+                    </span>
+                  </div>
+
+                  <h2 class="inbox-welcome-title">
                     ${
                       sub.channelFilter === 'facebook'
-                        ? svgIcon('facebook', 44)
+                        ? 'Bandeja de Facebook Messenger'
                         : sub.channelFilter === 'instagram'
-                        ? svgIcon('instagram', 44)
+                        ? 'Bandeja de Instagram Direct'
                         : sub.channelFilter === 'tiktok'
-                        ? svgIcon('tiktok', 44)
-                        : svgIcon('messageSquare', 44)
+                        ? 'Bandeja de TikTok Business'
+                        : sub.channelFilter === 'whatsapp'
+                        ? 'Bandeja de WhatsApp'
+                        : 'Empieza tu chat ahora'
                     }
+                  </h2>
+                  <p class="inbox-welcome-subtitle">
+                    ${
+                      sub.channelFilter === 'facebook'
+                        ? `Atiende los mensajes y comentarios de ${conn.fb_page_name || 'tu Fan Page comercial'} en tiempo real.`
+                        : sub.channelFilter === 'instagram'
+                        ? `Gestiona mensajes directos, menciones y respuestas de historias de Instagram.`
+                        : sub.channelFilter === 'tiktok'
+                        ? `Gestiona prospectos de TikTok Ads y mensajes directos comerciales.`
+                        : 'Centraliza WhatsApp, Facebook, Instagram y TikTok desde una sola bandeja. Selecciona un chat o inicia uno nuevo.'
+                    }
+                  </p>
+
+                  <div class="m3-welcome-actions-stack">
+                    <button type="button" class="btn btn-primary m3-welcome-primary-btn js-opt-new-contact" id="btn-welcome-new-chat">
+                      ${svgIcon('plus', 16)}
+                      <span>Añadir contacto / Iniciar chat</span>
+                    </button>
+
+                    <div class="m3-welcome-tiles-grid">
+                      ${
+                        sub.channelFilter === 'instagram'
+                          ? `
+                        <button type="button" class="m3-welcome-tile-btn js-opt-sync-ig">
+                          <span class="m3-welcome-tile-icon">${svgIcon('instagram', 17)}</span>
+                          <div>
+                            <strong>Sincronizar Instagram</strong>
+                            <span>Actualizar mensajes</span>
+                          </div>
+                        </button>
+                        `
+                          : sub.channelFilter === 'facebook'
+                          ? `
+                        <button type="button" class="m3-welcome-tile-btn js-opt-sync-fb">
+                          <span class="m3-welcome-tile-icon">${svgIcon('facebook', 17)}</span>
+                          <div>
+                            <strong>Sincronizar Facebook</strong>
+                            <span>Actualizar mensajes</span>
+                          </div>
+                        </button>
+                        `
+                          : sub.channelFilter === 'whatsapp'
+                          ? `
+                        <button type="button" class="m3-welcome-tile-btn js-opt-sync-wa">
+                          <span class="m3-welcome-tile-icon">${svgIcon('whatsapp', 17)}</span>
+                          <div>
+                            <strong>Sincronizar WhatsApp</strong>
+                            <span>Actualizar mensajes</span>
+                          </div>
+                        </button>
+                        `
+                          : `
+                        <button type="button" class="m3-welcome-tile-btn js-opt-sync-all">
+                          <span class="m3-welcome-tile-icon">${svgIcon('refresh', 17)}</span>
+                          <div>
+                            <strong>Sincronizar Redes</strong>
+                            <span>Todas las bandejas</span>
+                          </div>
+                        </button>
+                        `
+                      }
+                      <button type="button" class="m3-welcome-tile-btn js-opt-broadcast">
+                        <span class="m3-welcome-tile-icon">${svgIcon('megaphone', 17)}</span>
+                        <div>
+                          <strong>Mensaje Masivo</strong>
+                          <span>Campaña WhatsApp</span>
+                        </div>
+                      </button>
+                    </div>
                   </div>
-                  <div class="inbox-welcome-badge">
-                    ${svgIcon('check', 14)}
+
+                  <div class="inbox-welcome-security-note">
+                    ${svgIcon('lock', 13)}
+                    <span>Mensajes protegidos con cifrado y trazabilidad oficial.</span>
                   </div>
-                </div>
-
-                <h2 class="inbox-welcome-title">
-                  ${
-                    sub.channelFilter === 'facebook'
-                      ? 'Bandeja de Facebook Messenger'
-                      : sub.channelFilter === 'instagram'
-                      ? 'Bandeja de Instagram Direct'
-                      : sub.channelFilter === 'tiktok'
-                      ? 'Bandeja de TikTok Business'
-                      : sub.channelFilter === 'whatsapp'
-                      ? 'Bandeja de WhatsApp'
-                      : 'Empieza tu chat ahora'
-                  }
-                </h2>
-                <p class="inbox-welcome-subtitle">
-                  ${
-                    sub.channelFilter === 'facebook'
-                      ? `Atiende los mensajes y comentarios de ${conn.fb_page_name || 'tu Fan Page comercial'} en tiempo real.`
-                      : sub.channelFilter === 'instagram'
-                      ? `Gestiona mensajes directos, menciones y respuestas de historias de Instagram.`
-                      : sub.channelFilter === 'tiktok'
-                      ? `Gestiona prospectos de TikTok Ads y mensajes directos comerciales.`
-                      : 'Envía y recibe mensajes omnicanal sin mantener tu teléfono conectado. Selecciona una conversación de la lista o inicia una nueva.'
-                  }
-                </p>
-
-                <div class="inbox-welcome-actions">
-                  <button type="button" class="btn btn-primary js-opt-new-contact" id="btn-welcome-new-chat">
-                    ${svgIcon('plus', 15)}
-                    <span>Añadir contacto / Iniciar chat</span>
-                  </button>
-                  ${
-                    sub.channelFilter === 'instagram'
-                      ? `
-                    <button type="button" class="btn btn-secondary js-opt-sync-ig">
-                      ${svgIcon('instagram', 15)}
-                      <span>Sincronizar Instagram</span>
-                    </button>
-                    `
-                      : sub.channelFilter === 'facebook'
-                      ? `
-                    <button type="button" class="btn btn-secondary js-opt-sync-fb">
-                      ${svgIcon('facebook', 15)}
-                      <span>Sincronizar Facebook</span>
-                    </button>
-                    `
-                      : sub.channelFilter === 'whatsapp'
-                      ? `
-                    <button type="button" class="btn btn-secondary js-opt-sync-wa">
-                      ${svgIcon('whatsapp', 15)}
-                      <span>Sincronizar WhatsApp</span>
-                    </button>
-                    `
-                      : `
-                    <button type="button" class="btn btn-secondary js-opt-sync-all">
-                      ${svgIcon('refresh', 15)}
-                      <span>Sincronizar Todas las Redes</span>
-                    </button>
-                    `
-                  }
-                  <button type="button" class="btn btn-secondary js-opt-broadcast">
-                    ${svgIcon('megaphone', 15)}
-                    <span>Enviar Mensaje Masivo</span>
-                  </button>
-                </div>
-
-                <div class="inbox-welcome-security-note">
-                  ${svgIcon('lock', 13)}
-                  <span>Tus mensajes personales y de clientes están protegidos con cifrado y trazabilidad oficial.</span>
                 </div>
               </div>
             `
@@ -1617,27 +2354,29 @@ function openQuickRepliesManagerModal(callbacks: {
       'none';
 
     dialog.innerHTML = `
-      <div class="crm-form-modal-surface" style="max-width:740px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem;">
-          <div>
-            <h3 id="form-dialog-title" style="font-size:1.15rem;display:flex;align-items:center;gap:0.5rem;">
-              ${svgIcon('zap', 18)}
-              <span>Respuestas Automáticas / Rápidas con Comando <code>/</code></span>
-            </h3>
-            <p style="font-size:0.8rem;color:var(--text-muted);">
-              Cree respuestas con texto, audio, video, documento o foto. Al escribir <code>/</code> en el chat podrá enviarlas directo al WhatsApp del cliente.
-            </p>
+      <div class="crm-form-modal-surface m3-qr-modal" style="max-width:740px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;margin-bottom:1.1rem;">
+          <div style="display:flex;align-items:center;gap:0.7rem;">
+            <span class="m3-modal-icon-badge">${svgIcon('zap', 18)}</span>
+            <div>
+              <h3 id="form-dialog-title" style="font-size:1.15rem;margin:0;">
+                Respuestas Rápidas con Comando <code>/</code>
+              </h3>
+              <p style="font-size:0.78rem;color:var(--text-muted);margin:0.1rem 0 0;">
+                Cree plantillas con texto formateado, audio, video, documento o foto.
+              </p>
+            </div>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="close-qr-manager">
+          <button type="button" class="m3-icon-close-btn" id="close-qr-manager" aria-label="Cerrar">
             ${svgIcon('close', 16)}
           </button>
         </div>
 
         <!-- Formulario para Crear o Editar Respuesta Rápida -->
-        <form id="quick-reply-crud-form" style="padding:1rem;border-radius:0.85rem;background:var(--surface-subtle);border:1px solid var(--widget-border);margin-bottom:1.15rem;display:flex;flex-direction:column;gap:0.85rem;">
+        <form id="quick-reply-crud-form" class="m3-qr-form-card">
           <div style="display:flex;align-items:center;justify-content:space-between;">
             <strong style="font-size:0.88rem;">
-              ${editingItem ? `Editando comando /${editingItem.shortcut}` : 'Nueva Respuesta Automática (/)'}
+              ${editingItem ? `Editando comando /${editingItem.shortcut}` : 'Nueva Respuesta Rápida (/)'}
             </strong>
             ${
               editingItem
@@ -1649,15 +2388,15 @@ function openQuickRepliesManagerModal(callbacks: {
           <div class="config-grid-3">
             <div class="form-group">
               <label class="form-label" for="qr-shortcut">Comando (sin /) *</label>
-              <input type="text" id="qr-shortcut" class="form-control" placeholder="ej. catalogo" value="${editingItem?.shortcut || ''}" required />
+              <input type="text" id="qr-shortcut" class="form-control m3-input" placeholder="ej. catalogo" value="${editingItem?.shortcut || ''}" required />
             </div>
             <div class="form-group">
               <label class="form-label" for="qr-title">Título descriptivo *</label>
-              <input type="text" id="qr-title" class="form-control" placeholder="ej. Catálogo PDF 2026" value="${editingItem?.title || ''}" required />
+              <input type="text" id="qr-title" class="form-control m3-input" placeholder="ej. Catálogo PDF 2026" value="${editingItem?.title || ''}" required />
             </div>
             <div class="form-group">
-              <label class="form-label" for="qr-media-type">Tipo de Adjunto a Enviar</label>
-              <select id="qr-media-type" class="form-select">
+              <label class="form-label" for="qr-media-type">Tipo de Adjunto</label>
+              <select id="qr-media-type" class="form-select m3-input">
                 <option value="none" ${selectedType === 'none' ? 'selected' : ''}>Solo Texto</option>
                 <option value="image" ${selectedType === 'image' ? 'selected' : ''}>Foto / Imagen</option>
                 <option value="video" ${selectedType === 'video' ? 'selected' : ''}>Video (MP4)</option>
@@ -1668,25 +2407,34 @@ function openQuickRepliesManagerModal(callbacks: {
           </div>
 
           <div class="form-group" id="qr-media-upload-row" style="display:${selectedType === 'none' ? 'none' : 'flex'};flex-direction:column;gap:0.45rem;">
-            <label class="form-label" for="qr-media-file">Subir archivo de ${mediaTypeLabel(selectedType)} (se enviará por WhatsApp)</label>
+            <label class="form-label" for="qr-media-file">Archivo de ${mediaTypeLabel(selectedType)}</label>
             <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.6rem;">
-              <input
-                type="file"
-                id="qr-media-file"
-                class="form-control"
-                style="flex:1;padding:0.38rem;font-size:0.8rem;"
-                accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.xls,.xlsx,.txt,.zip"
-              />
-              <span id="qr-media-status-badge" class="tag-pill-minimal" style="--tag-color:#10b981;">
-                <span class="tag-dot"></span>
-                <span>${uploadedFilename ? `Archivo: ${uploadedFilename}` : 'Ningún archivo cargado aún'}</span>
-              </span>
+              <label for="qr-media-file" class="m3-user-avatar-upload-pill" style="flex:1;min-width:210px;">
+                <span class="m3-user-avatar-mini">${svgIcon('uploadCloud', 15)}</span>
+                <span id="qr-media-status-badge">${uploadedFilename ? escapeHtml(uploadedFilename) : 'Seleccionar archivo multimedia...'}</span>
+                <input
+                  type="file"
+                  id="qr-media-file"
+                  style="display:none;"
+                  accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.xls,.xlsx,.txt,.zip"
+                />
+              </label>
             </div>
           </div>
 
           <div class="form-group">
-            <label class="form-label" for="qr-body">Texto del Mensaje / Pie de archivo *</label>
-            <textarea id="qr-body" class="form-control" rows="2" placeholder="Escriba el texto que acompañará a esta respuesta rápida..." required>${editingItem?.body || ''}</textarea>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.35rem;">
+              <label class="form-label" for="qr-body" style="margin:0;">Texto del Mensaje / Pie de archivo *</label>
+              <div class="m3-qr-format-toolbar" role="toolbar" aria-label="Formato de respuesta rápida">
+                <button type="button" class="m3-fmt-btn js-qr-fmt" data-fmt="paragraph" title="Párrafo / Cita">¶</button>
+                <button type="button" class="m3-fmt-btn js-qr-fmt" data-fmt="bold" title="Negrita (*texto*)"><strong>B</strong></button>
+                <button type="button" class="m3-fmt-btn js-qr-fmt" data-fmt="italic" title="Cursiva (_texto_)"><em>I</em></button>
+                <button type="button" class="m3-fmt-btn js-qr-fmt" data-fmt="strike" title="Tachado (~texto~)"><s>S</s></button>
+                <button type="button" class="m3-fmt-btn js-qr-fmt" data-fmt="list" title="Lista (- punto)">•≡</button>
+                <button type="button" class="m3-fmt-btn js-qr-fmt" data-fmt="code" title="Código (\`código\`)"><code>&lt;/&gt;</code></button>
+              </div>
+            </div>
+            <textarea id="qr-body" class="form-control m3-input" rows="3" placeholder="Escriba el texto (*negrita*, _cursiva_, - listas)..." required>${editingItem?.body || ''}</textarea>
           </div>
 
           <div style="display:flex;justify-content:flex-end;">
@@ -1702,7 +2450,7 @@ function openQuickRepliesManagerModal(callbacks: {
           ${sub.quickReplies
             .map(
               (qr) => `
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;padding:0.65rem 0.85rem;border-radius:0.75rem;background:var(--page-bg);border:1px solid var(--widget-border);">
+              <div class="m3-qr-item-card">
                 <div style="min-width:0;flex:1;">
                   <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
                     <span class="slash-shortcut-code">/${qr.shortcut}</span>
@@ -1716,8 +2464,8 @@ function openQuickRepliesManagerModal(callbacks: {
                         : ''
                     }
                   </div>
-                  <p style="font-size:0.78rem;color:var(--text-secondary);margin-top:0.2rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                    ${qr.body}
+                  <p style="font-size:0.78rem;color:var(--text-secondary);margin:0.2rem 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                    ${escapeHtml(qr.body)}
                   </p>
                 </div>
                 <div style="display:flex;align-items:center;gap:0.35rem;flex:none;">
@@ -1781,6 +2529,31 @@ function openQuickRepliesManagerModal(callbacks: {
       if (badge) {
         badge.innerHTML = `<span class="tag-dot"></span><span>Cargado: ${uploadedFilename}</span>`;
       }
+    });
+
+    // Barra de formato de texto en Respuestas Rápidas
+    dialog.querySelectorAll('.js-qr-fmt').forEach((fmtBtn) => {
+      fmtBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
+      fmtBtn.addEventListener('click', () => {
+        const ta = dialog.querySelector('#qr-body') as HTMLTextAreaElement | null;
+        if (!ta) return;
+        const fmt = fmtBtn.getAttribute('data-fmt');
+        const start = ta.selectionStart || 0;
+        const end = ta.selectionEnd || 0;
+        const selected = ta.value.slice(start, end) || 'texto';
+        let wrapped = selected;
+        if (fmt === 'bold') wrapped = `*${selected}*`;
+        else if (fmt === 'italic') wrapped = `_${selected}_`;
+        else if (fmt === 'strike') wrapped = `~${selected}~`;
+        else if (fmt === 'code') wrapped = selected.includes('\n') ? `\`\`\`\n${selected}\n\`\`\`` : `\`${selected}\``;
+        else if (fmt === 'paragraph') wrapped = selected.split('\n').map((l) => `> ${l}`).join('\n');
+        else if (fmt === 'list') wrapped = selected.split('\n').map((l) => `- ${l}`).join('\n');
+
+        ta.value = ta.value.slice(0, start) + wrapped + ta.value.slice(end);
+        ta.focus();
+        ta.selectionStart = start;
+        ta.selectionEnd = start + wrapped.length;
+      });
     });
 
     dialog.querySelector('#quick-reply-crud-form')?.addEventListener('submit', async (e) => {
@@ -2014,7 +2787,7 @@ export function renderTabConnectionsHtml(
 
   const disabledAttr = canEdit ? '' : 'disabled';
   const isQrMode = conn.wa_active_mode === 'qr';
-  const webhookUrl = `${window.location.origin}/api/webhooks/omnichannel`;
+  const octuviaWebhookUrl = `${window.location.origin}/api/webhooks/octuvia`;
 
   return `
     <div style="display:flex;flex-direction:column;gap:1.5rem;">
@@ -2031,7 +2804,7 @@ export function renderTabConnectionsHtml(
             </p>
           </div>
           <span class="badge">
-            Modalidad Activa: ${isQrMode ? 'Servidor QR Interno (WhatsApp Normal / Business)' : 'WhatsApp Cloud API (Masivos y Chatbot)'}
+            Modalidad Activa: ${isQrMode ? 'Servidor QR Interno (WhatsApp Normal / Business)' : 'Octuvia API Omnicanal (api.octuvia.com/v1)'}
           </span>
         </div>
 
@@ -2053,13 +2826,13 @@ export function renderTabConnectionsHtml(
           <button type="button" class="wa-mode-card ${!isQrMode ? 'active' : ''} js-select-wa-mode" data-mode="api" ${disabledAttr}>
             <div style="display:flex;align-items:center;justify-content:space-between;width:100%;">
               <strong style="font-size:0.98rem;display:inline-flex;align-items:center;gap:0.5rem;color:var(--text-primary);">
-                ${svgIcon('bot', 18)}
-                <span>Opción 2: WhatsApp Cloud API (Masivos + Chatbot)</span>
+                ${svgIcon('sparkles', 18)}
+                <span>Opción 2: Octuvia API Omnicanal</span>
               </strong>
               ${!isQrMode ? `<span class="micro-perm-pill on">${svgIcon('check', 12)} <span>Activo</span></span>` : ''}
             </div>
             <p style="font-size:0.8rem;color:var(--text-secondary);line-height:1.45;">
-              Ideal para <strong>mensajes masivos (Broadcast)</strong>, <strong>chatbots inteligentes</strong>, flujos automatizados y multi-agente de alto volumen mediante la API oficial de Meta.
+              Conecta <strong>WhatsApp, Messenger, Instagram y TikTok</strong> con una sola API Key (<code>api.octuvia.com/v1</code>): plantillas, flows, leads, comentarios, publicaciones, colas, diagnóstico y webhooks.
             </p>
           </button>
         </div>
@@ -2158,46 +2931,60 @@ export function renderTabConnectionsHtml(
           </div>
         `
             : `
-          <!-- PANEL MODO 2: WHATSAPP CLOUD API OFICIAL (MASIVOS + CHATBOT IA) -->
-          <div style="padding:1.25rem;border-radius:0.95rem;background:var(--surface-subtle);border:1px solid var(--widget-border);display:flex;flex-direction:column;gap:1.1rem;">
+          <!-- PANEL MODO 2: OCTUVIA API OMNICANAL (https://api.octuvia.com/v1) -->
+          <div style="padding:1.25rem;border-radius:18px;background:var(--surface-subtle);border:1px solid var(--widget-border);display:flex;flex-direction:column;gap:1.1rem;">
             <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.75rem;">
               <div>
-                <h4 style="font-size:1.05rem;">Credenciales de WhatsApp Cloud API, Mensajes Masivos y Chatbot</h4>
-                <p style="font-size:0.8rem;color:var(--text-muted);">
-                  Conecte su cuenta de Meta for Developers para habilitar envíos masivos, plantillas verificadas y respuestas de Chatbot.
+                <h4 style="font-size:1.05rem;display:flex;align-items:center;gap:0.45rem;">
+                  ${svgIcon('sparkles', 17)}
+                  <span>Integración Octuvia API Omnicanal</span>
+                </h4>
+                <p style="font-size:0.8rem;color:var(--text-muted);margin-top:0.15rem;">
+                  Base URL: <code>https://api.octuvia.com/v1</code> · Una sola API Key de workspace para cuentas, plantillas, flows, mensajes, leads, comentarios, publicaciones y webhooks.
                 </p>
               </div>
-              <span class="micro-perm-pill on">
-                ${svgIcon('checkCircle', 13)}
-                <span>API Lista para Masivos y Chatbot</span>
-              </span>
+              <a href="https://docs.octuvia.com/" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">
+                ${svgIcon('externalLink', 13)}
+                <span>Docs Octuvia</span>
+              </a>
             </div>
 
             <div class="config-grid-3">
               <div class="form-group">
-                <label class="form-label" for="conn-wa-phone-id">Phone Number ID *</label>
-                <input type="text" id="conn-wa-phone-id" class="form-control" value="${conn.wa_phone_number_id}" ${disabledAttr} />
+                <label class="form-label" for="conn-octuvia-api-key">API Key de Octuvia (Bearer) *</label>
+                <input type="password" id="conn-octuvia-api-key" class="form-control" value="${escapeHtml(conn.octuvia_api_key || '')}" placeholder="octuvia_live_..." ${disabledAttr} />
               </div>
               <div class="form-group">
-                <label class="form-label" for="conn-wa-waba-id">WhatsApp Business Account ID *</label>
-                <input type="text" id="conn-wa-waba-id" class="form-control" value="${conn.wa_business_account_id}" ${disabledAttr} />
+                <label class="form-label" for="conn-octuvia-account-id">Account ID (acc_...)</label>
+                <input type="text" id="conn-octuvia-account-id" class="form-control" value="${escapeHtml(conn.octuvia_account_id || '')}" placeholder="acc_..." ${disabledAttr} />
               </div>
               <div class="form-group">
-                <label class="form-label" for="conn-wa-verify-token">Webhook Verify Token *</label>
-                <input type="text" id="conn-wa-verify-token" class="form-control" value="${conn.wa_verify_token}" ${disabledAttr} />
+                <label class="form-label" for="conn-octuvia-webhook-secret">Webhook Secret (whsec_...)</label>
+                <input type="password" id="conn-octuvia-webhook-secret" class="form-control" value="${escapeHtml(conn.octuvia_webhook_secret || '')}" placeholder="whsec_..." ${disabledAttr} />
               </div>
             </div>
 
             <div class="config-grid-2">
               <div class="form-group">
-                <label class="form-label" for="conn-wa-access-token">Token Permanente de Acceso (System User Token) *</label>
-                <input type="password" id="conn-wa-access-token" class="form-control" value="${conn.wa_access_token}" ${disabledAttr} />
+                <label class="form-label" for="conn-octuvia-platform">Plataforma para Connect Link (1 clic)</label>
+                <div style="display:flex;gap:0.45rem;">
+                  <select id="conn-octuvia-platform" class="form-select" ${disabledAttr}>
+                    <option value="whatsapp" ${(conn.octuvia_platform || 'whatsapp') === 'whatsapp' ? 'selected' : ''}>WhatsApp</option>
+                    <option value="messenger" ${conn.octuvia_platform === 'messenger' ? 'selected' : ''}>Messenger</option>
+                    <option value="instagram" ${conn.octuvia_platform === 'instagram' ? 'selected' : ''}>Instagram</option>
+                    <option value="tiktok" ${conn.octuvia_platform === 'tiktok' ? 'selected' : ''}>TikTok</option>
+                  </select>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-octuvia-connect-link" ${disabledAttr}>
+                    ${svgIcon('link', 14)}
+                    <span>Crear Connect Link</span>
+                  </button>
+                </div>
               </div>
               <div class="form-group">
-                <label class="form-label">URL de Webhook para Meta App Dashboard</label>
+                <label class="form-label">Webhook Callback URL para Octuvia</label>
                 <div style="display:flex;gap:0.45rem;">
-                  <input type="text" class="form-control" value="${webhookUrl}" readonly />
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-webhook" data-url="${webhookUrl}">
+                  <input type="text" class="form-control" value="${octuviaWebhookUrl}" readonly />
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-webhook" data-url="${octuviaWebhookUrl}">
                     ${svgIcon('copy', 14)}
                     <span>Copiar</span>
                   </button>
@@ -2205,15 +2992,43 @@ export function renderTabConnectionsHtml(
               </div>
             </div>
 
+            <div style="display:flex;flex-wrap:wrap;gap:0.5rem;">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-octuvia-list-accounts" ${disabledAttr}>
+                ${svgIcon('refresh', 14)}
+                <span>Listar Cuentas (GET /accounts)</span>
+              </button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-octuvia-list-templates" ${disabledAttr}>
+                ${svgIcon('fileText', 14)}
+                <span>Ver Plantillas (GET /templates)</span>
+              </button>
+            </div>
+            <div id="octuvia-api-result-box" style="display:none;padding:0.75rem 0.9rem;border-radius:14px;background:var(--widget-bg);border:1px solid var(--widget-border);font-size:0.78rem;max-height:220px;overflow-y:auto;"></div>
+
+            <div style="display:flex;flex-wrap:wrap;gap:0.4rem;">
+              ${[
+                'WhatsApp · Números, Plantillas y Flows',
+                'Messenger, Instagram y TikTok',
+                'Webhooks firmados (whsec_)',
+                'Comentarios y Menciones',
+                'Leads y Formularios',
+                'Publicaciones, Colas y Masivos',
+                'Diagnóstico y Traza de Mensajes',
+              ]
+                .map(
+                  (cap) => `<span class="m3-inbox-filter-chip active">${svgIcon('check', 11)}<span>${cap}</span></span>`
+                )
+                .join('')}
+            </div>
+
             <div class="config-grid-2" style="padding-top:0.5rem;border-top:1px dashed var(--widget-border);">
               <div style="display:flex;flex-direction:column;gap:0.55rem;">
                 <label style="display:flex;align-items:center;gap:0.65rem;font-size:0.88rem;font-weight:600;cursor:pointer;">
                   <input type="checkbox" id="conn-wa-mass-enabled" switch ${conn.wa_mass_messaging_enabled ? 'checked' : ''} ${disabledAttr} />
-                  <span>Habilitar Módulo de Mensajes Masivos (Campañas / Broadcast)</span>
+                  <span>Habilitar Campañas / Envíos Masivos con Octuvia</span>
                 </label>
                 <label style="display:flex;align-items:center;gap:0.65rem;font-size:0.88rem;font-weight:600;cursor:pointer;">
                   <input type="checkbox" id="conn-wa-chatbot-enabled" switch ${conn.wa_chatbot_enabled ? 'checked' : ''} ${disabledAttr} />
-                  <span>Habilitar Respuesta Automática de Chatbot IA al recibir mensajes</span>
+                  <span>Habilitar Respuesta Automática de Chatbot IA</span>
                 </label>
               </div>
 
@@ -2395,10 +3210,60 @@ export function renderTabConnectionsHtml(
         </div>
       </div>
 
+      <!-- Almacenamiento Multimedia en la Nube (Cloudflare R2 - S3 Compatible) -->
+      <div class="crm-widget" style="padding:1.35rem;border-radius:var(--radius-xl);display:flex;flex-direction:column;gap:1rem;">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.75rem;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:0.7rem;">
+            <div style="width:42px;height:42px;border-radius:14px;background:color-mix(in srgb, #f38020 14%, transparent);color:#f38020;display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+              ${svgIcon('uploadCloud', 20)}
+            </div>
+            <div>
+              <h3 style="margin:0;font-size:1rem;font-weight:700;">Almacenamiento Multimedia — Cloudflare R2</h3>
+              <p class="text-muted" style="margin:0.15rem 0 0;font-size:0.8rem;">
+                Guarda fotos, videos, notas de voz, documentos y avatares fuera de PostgreSQL con $0 en ancho de banda (egress). Si se deja vacío, usa almacenamiento local <code>/uploads</code>.
+              </p>
+            </div>
+          </div>
+          <span class="badge ${conn.r2_account_id && conn.r2_bucket_name && conn.r2_access_key_id ? 'badge-success' : 'badge-neutral'}">
+            ${conn.r2_account_id && conn.r2_bucket_name && conn.r2_access_key_id ? 'R2 Configurado' : 'Fallback Local (/uploads)'}
+          </span>
+        </div>
+
+        <div class="crm-grid-2" style="gap:0.85rem;">
+          <div>
+            <label class="form-label" for="conn-r2-account-id">Cloudflare Account ID</label>
+            <input type="text" id="conn-r2-account-id" class="form-control" placeholder="Ej. 8f3a1c2d4e5b6a7c8d9e0f1a2b3c4d5e" value="${conn.r2_account_id || ''}" ${disabledAttr} />
+          </div>
+          <div>
+            <label class="form-label" for="conn-r2-bucket">Nombre del Bucket R2</label>
+            <input type="text" id="conn-r2-bucket" class="form-control" placeholder="Ej. crm-cliente-media" value="${conn.r2_bucket_name || ''}" ${disabledAttr} />
+          </div>
+          <div>
+            <label class="form-label" for="conn-r2-access-key">Access Key ID (API Token R2)</label>
+            <input type="text" id="conn-r2-access-key" class="form-control" placeholder="Access Key ID de R2" value="${conn.r2_access_key_id || ''}" ${disabledAttr} />
+          </div>
+          <div>
+            <label class="form-label" for="conn-r2-secret-key">Secret Access Key</label>
+            <input type="password" id="conn-r2-secret-key" class="form-control" placeholder="Secret Access Key de R2" value="${conn.r2_secret_access_key || ''}" ${disabledAttr} />
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:flex-end;gap:0.75rem;flex-wrap:wrap;">
+          <div style="flex:1;min-width:240px;">
+            <label class="form-label" for="conn-r2-public-url">Dominio Público CDN (Opcional)</label>
+            <input type="url" id="conn-r2-public-url" class="form-control" placeholder="https://media.tudominio.com (si se omite, el CRM sirve los archivos por proxy /api/media/r2/)" value="${conn.r2_public_url || ''}" ${disabledAttr} />
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-test-r2-conn" style="height:40px;padding:0 1rem;border-radius:12px;" ${disabledAttr}>
+            ${svgIcon('check', 15)}
+            <span>Probar Conexión R2</span>
+          </button>
+        </div>
+      </div>
+
       <div style="display:flex;justify-content:flex-end;">
         <button type="button" class="btn btn-primary crm-mobile-btn-full" id="btn-save-all-connections" ${disabledAttr}>
           ${svgIcon('save', 16)}
-          <span>Guardar Configuración de Conexiones Omnicanal</span>
+          <span>Guardar Configuración de Conexiones</span>
         </button>
       </div>
     </div>
@@ -2424,6 +3289,9 @@ export function scrollLatestChatMessageIntoView(): void {
 
 let activeQrPollTimer: number | null = null;
 let activeInboxPollTimer: number | null = null;
+let activeInboxEventSource: EventSource | null = null;
+let activeQrEventSource: EventSource | null = null;
+let activeVisibilityHandler: (() => void) | null = null;
 
 function clearLiveTimers() {
   if (activeQrPollTimer !== null) {
@@ -2433,6 +3301,18 @@ function clearLiveTimers() {
   if (activeInboxPollTimer !== null) {
     window.clearInterval(activeInboxPollTimer);
     activeInboxPollTimer = null;
+  }
+  if (activeInboxEventSource !== null) {
+    activeInboxEventSource.close();
+    activeInboxEventSource = null;
+  }
+  if (activeQrEventSource !== null) {
+    activeQrEventSource.close();
+    activeQrEventSource = null;
+  }
+  if (activeVisibilityHandler !== null) {
+    document.removeEventListener('visibilitychange', activeVisibilityHandler);
+    activeVisibilityHandler = null;
   }
 }
 
@@ -2612,7 +3492,7 @@ export function openMediaLightboxModal(opts: {
         if (isNaN(sec) || !isFinite(sec)) return '0:00';
         const m = Math.floor(sec / 60);
         const s = Math.floor(sec % 60);
-        return `${m}:${s < 10 ? '0' : ''}${s}`;
+      return `${m}:${s < 10 ? '0' : ''}${s}`;
       };
 
       const updateTimes = () => {
@@ -2930,7 +3810,7 @@ export function openForwardMessageModal(callbacks: {
       .map((c) => {
         const isChecked = selectedIds.has(c.id);
         const initials = c.contact_name ? c.contact_name.slice(0, 2).toUpperCase() : 'WA';
-        return `
+      return `
           <div class="forward-contact-item ${isChecked ? 'is-selected' : ''}" data-conv-id="${c.id}">
             <input type="checkbox" class="forward-contact-checkbox" ${isChecked ? 'checked' : ''} tabindex="-1" />
             <div class="avatar-circle-sm" style="width:34px;height:34px;font-size:0.75rem;flex-shrink:0;">
@@ -3567,136 +4447,364 @@ export function bindOmnichannelInboxEvents(callbacks: {
     }
   };
 
-  // Polling silencioso en tiempo real para nuevos mensajes entrantes y actualización de checks
-  let lastFullInboxPoll = 0;
-  activeInboxPollTimer = window.setInterval(async () => {
-    if (!document.querySelector('.inbox-workspace-100vh')) {
-      clearLiveTimers();
-      return;
-    }
+  // Motor en Tiempo Real (SSE) + Sincronización Incremental + Respaldo cada 30s
+  if (maxKnownMessageId === 0 && sub.messages.length > 0) {
+    maxKnownMessageId = sub.messages.reduce((max, m) => Math.max(max, m.id), 0);
+  }
+
+  const preserveFocusRerender = () => {
     const activeEl = document.activeElement;
     const isTyping =
       activeEl &&
       (activeEl.id === 'inbox-search-input' ||
         activeEl.id === 'chat-composer-input' ||
         activeEl.id === 'new-conv-note-input');
+    const wasFocused = activeEl?.id === 'chat-composer-input';
+    const draft =
+      (document.getElementById('chat-composer-input') as HTMLTextAreaElement | null)?.value || '';
+    const selStart =
+      (document.getElementById('chat-composer-input') as HTMLTextAreaElement | null)?.selectionStart ??
+      draft.length;
+    const selEnd =
+      (document.getElementById('chat-composer-input') as HTMLTextAreaElement | null)?.selectionEnd ??
+      draft.length;
 
-    try {
-      // Estado ligero de sincronización: evita descargar todos los mensajes mientras WhatsApp sincroniza
-      let syncJustFinished = false;
-      try {
-        const st = await apiFetch<WaSyncStatus>('/api/inbox/sync-status');
-        const wasActive = Boolean(sub.waSync?.active);
-        sub.waSync = st;
-        if (st.active) {
-          const bannerEl = document.getElementById('wa-sync-banner');
-          if (!bannerEl) {
-            rerender();
-          } else {
-            const { pct, detail, title } = waSyncProgress(st);
-            const titleEl = document.getElementById('wa-sync-title');
-            const detailEl = document.getElementById('wa-sync-detail');
-            const fillEl = document.getElementById('wa-sync-bar-fill');
-            if (titleEl) titleEl.textContent = title;
-            if (detailEl) detailEl.textContent = detail;
-            if (fillEl) fillEl.style.width = `${pct}%`;
-          }
-          if (Date.now() - lastFullInboxPoll < 8000) return;
-        } else if (wasActive) {
-          syncJustFinished = true;
-          const bannerEl = document.getElementById('wa-sync-banner');
-          if (bannerEl) bannerEl.remove();
-        }
-      } catch {
-        // Ignorar: si falla el estado se continúa con el sondeo normal
+    rerender();
+
+    const newComposer = document.getElementById('chat-composer-input') as HTMLTextAreaElement | null;
+    if (newComposer) {
+      if (draft) newComposer.value = draft;
+      if (wasFocused || isTyping) {
+        newComposer.focus();
+        try {
+          newComposer.setSelectionRange(selStart, selEnd);
+        } catch {}
       }
-      lastFullInboxPoll = Date.now();
+    }
+  };
 
-      const pollUrl = sub.selectedConversationId
-        ? `/api/inbox?active_conv_id=${sub.selectedConversationId}`
-        : `/api/inbox`;
+  const patchConversationItemInDom = (conv: OmnichannelConversation) => {
+    const listEl = document.getElementById('inbox-conversations-list');
+    if (!listEl) return;
+    const existingBtn = listEl.querySelector(`.js-select-conv[data-conv-id="${conv.id}"]`) as HTMLElement | null;
+    if (!existingBtn) {
+      preserveFocusRerender();
+      return;
+    }
+    // Mover al tope de la lista y actualizar texto, hora y badge sin destruir el resto
+    if (listEl.firstElementChild !== existingBtn) {
+      listEl.prepend(existingBtn);
+    }
+    const timeEl = existingBtn.querySelector('span[style*="font-size:0.7rem"]');
+    if (timeEl) timeEl.textContent = conv.last_message_time;
+    const textEl = existingBtn.querySelector('p');
+    if (textEl) textEl.textContent = conv.last_message_text;
 
-      const latest = await apiFetch<{
-        conversations: OmnichannelConversation[];
-        messages: OmnichannelMessage[];
-        connections: ChannelConnections;
-        quickReplies: QuickReplyItem[];
-        tags: CrmTagItem[];
-        notes: ConversationNoteItem[];
-      }>(pollUrl);
-
-      // 1. Detectar si hay mensajes nuevos de contactos
-      if (maxKnownMessageId === 0) {
-        maxKnownMessageId = latest.messages.reduce((max, m) => Math.max(max, m.id), 0);
-      } else {
-        const newIncoming = latest.messages.filter(
-          (m) => m.id > maxKnownMessageId && m.sender_type === 'contact'
-        );
-        if (newIncoming.length > 0) {
-          const newest = newIncoming[newIncoming.length - 1];
-          maxKnownMessageId = latest.messages.reduce((max, m) => Math.max(max, m.id), 0);
-          triggerNewMessageNotification(newest.sender_name, newest.body);
-          showSystemToast(
-            `Mensaje de ${newest.sender_name}`,
-            newest.body || 'Nuevo archivo o nota de voz recibido.',
-            'info'
-          );
+    const metaRow = existingBtn.querySelector('.conv-tags-inline')?.parentElement;
+    if (metaRow) {
+      const oldBadge = metaRow.querySelector('.js-conv-unread-badge, span[style*="border-radius:99px"]');
+      if (conv.unread_count > 0) {
+        if (oldBadge) {
+          oldBadge.textContent = String(conv.unread_count);
         } else {
-          maxKnownMessageId = Math.max(
-            maxKnownMessageId,
-            latest.messages.reduce((max, m) => Math.max(max, m.id), 0)
+          metaRow.insertAdjacentHTML(
+            'beforeend',
+            `<span class="js-conv-unread-badge" style="background:var(--btn-bg);color:var(--btn-text);font-size:0.66rem;font-weight:700;padding:0.06rem 0.42rem;border-radius:99px;flex:none;">${conv.unread_count}</span>`
           );
+        }
+      } else if (oldBadge) {
+        oldBadge.remove();
+      }
+    }
+  };
+
+  const upsertLocalConversation = (incomingConv?: OmnichannelConversation | null, msg?: OmnichannelMessage) => {
+    if (!incomingConv && !msg) return null;
+    const targetId = incomingConv?.id || msg?.conversation_id;
+    if (!targetId) return null;
+    const idx = sub.conversations.findIndex((c) => c.id === targetId);
+    let updatedConv: OmnichannelConversation;
+    if (idx !== -1) {
+      updatedConv = {
+        ...sub.conversations[idx],
+        ...(incomingConv || {}),
+      };
+      if (msg && !incomingConv) {
+        updatedConv.last_message_text = msg.body;
+        updatedConv.last_message_time = msg.time_label;
+        if (msg.sender_type === 'contact' && sub.selectedConversationId !== targetId) {
+          updatedConv.unread_count = (updatedConv.unread_count || 0) + 1;
+        }
+      }
+      if (sub.selectedConversationId === targetId) {
+        updatedConv.unread_count = 0;
+      }
+      sub.conversations.splice(idx, 1);
+      sub.conversations.unshift(updatedConv);
+    } else if (incomingConv) {
+      updatedConv = {
+        ...incomingConv,
+        unread_count: sub.selectedConversationId === targetId ? 0 : incomingConv.unread_count,
+      };
+      sub.conversations.unshift(updatedConv);
+    } else {
+      return null;
+    }
+    return updatedConv;
+  };
+
+  const syncIncrementalChanges = async () => {
+    if (!document.querySelector('.inbox-workspace-100vh')) return;
+    try {
+      const qs = new URLSearchParams();
+      qs.set('since_message_id', String(maxKnownMessageId));
+      if (sub.selectedConversationId) qs.set('active_conv_id', String(sub.selectedConversationId));
+      const diff = await apiFetch<{
+        conversations: OmnichannelConversation[];
+        newMessages: OmnichannelMessage[];
+      }>(`/api/inbox/changes?${qs.toString()}`);
+
+      let changed = false;
+      if (diff.conversations.length !== sub.conversations.length) {
+        changed = true;
+      }
+      sub.conversations = diff.conversations;
+
+      if (diff.newMessages.length > 0) {
+        maxKnownMessageId = Math.max(
+          maxKnownMessageId,
+          diff.newMessages.reduce((m, x) => Math.max(m, x.id), 0)
+        );
+        const activeNew = sub.selectedConversationId
+          ? diff.newMessages.filter((m) => m.conversation_id === sub.selectedConversationId)
+          : [];
+        if (activeNew.length > 0) {
+          for (const m of activeNew) {
+            if (!sub.messages.some((x) => x.id === m.id)) {
+              sub.messages.push(m);
+              changed = true;
+            }
+          }
+          if (sub.selectedConversationId) {
+            conversationMessagesCache.set(sub.selectedConversationId, [...sub.messages]);
+          }
+        }
+        const contactMsgs = diff.newMessages.filter((m) => m.sender_type === 'contact');
+        if (contactMsgs.length > 0) {
+          const newest = contactMsgs[contactMsgs.length - 1];
+          triggerNewMessageNotification(newest.sender_name, newest.body);
         }
       }
 
-      // 2. Comprobar si cambió el número de mensajes, el estado de los checks de entrega, o los no leídos
-      const msgCountChanged = latest.messages.length !== sub.messages.length;
-      const statusChanged = latest.messages.some((m) => {
-        const oldM = sub.messages.find((x) => x.id === m.id);
-        return oldM && oldM.delivery_status !== m.delivery_status;
-      });
-      const unreadChanged = latest.conversations.some((c) => {
-        const oldC = sub.conversations.find((x) => x.id === c.id);
-        return oldC && oldC.unread_count !== c.unread_count;
-      });
-
-      if (msgCountChanged || statusChanged || unreadChanged || syncJustFinished || latest.conversations.length !== sub.conversations.length) {
-        const wasFocused = document.activeElement?.id === 'chat-composer-input';
-        const draft =
-          (document.getElementById('chat-composer-input') as HTMLTextAreaElement | null)?.value || '';
-        const selStart =
-          (document.getElementById('chat-composer-input') as HTMLTextAreaElement | null)?.selectionStart ??
-          draft.length;
-        const selEnd =
-          (document.getElementById('chat-composer-input') as HTMLTextAreaElement | null)?.selectionEnd ??
-          draft.length;
-
-        sub.conversations = latest.conversations;
-        sub.messages = latest.messages;
-        if (sub.selectedConversationId) {
-          conversationMessagesCache.set(sub.selectedConversationId, latest.messages);
-        }
-        sub.connections = latest.connections;
-        sub.quickReplies = latest.quickReplies || sub.quickReplies;
-        sub.tags = latest.tags || sub.tags;
-        sub.notes = latest.notes || sub.notes;
-        rerender();
-
-        const newComposer = document.getElementById('chat-composer-input') as HTMLTextAreaElement | null;
-        if (newComposer) {
-          if (draft) newComposer.value = draft;
-          if (wasFocused || isTyping) {
-            newComposer.focus();
-            try {
-              newComposer.setSelectionRange(selStart, selEnd);
-            } catch {}
-          }
-        }
+      if (changed) {
+        preserveFocusRerender();
       }
     } catch {
-      // Ignorar errores de red temporales
+      // Ignorar errores temporales de red
     }
-  }, 2500);
+  };
+
+  const token = localStorage.getItem('nexus_crm_token');
+  if (token && typeof EventSource !== 'undefined') {
+    const sseUrl = `/api/inbox/events?token=${encodeURIComponent(token)}`;
+    const es = new EventSource(sseUrl);
+    activeInboxEventSource = es;
+    let sseHasOpenedOnce = false;
+
+    es.addEventListener('connected', () => {
+      if (sseHasOpenedOnce) {
+        syncIncrementalChanges();
+      }
+      sseHasOpenedOnce = true;
+    });
+
+    es.addEventListener('storage.updated', (ev: MessageEvent) => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data?.storage) {
+          window.dispatchEvent(new CustomEvent('crm:storage-updated', { detail: data.storage }));
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('message.new', (ev: MessageEvent) => {
+      if (!document.querySelector('.inbox-workspace-100vh')) {
+        clearLiveTimers();
+        return;
+      }
+      try {
+        const data = JSON.parse(ev.data) as {
+          conversationId: number;
+          message: OmnichannelMessage;
+          conversation?: OmnichannelConversation | null;
+        };
+        const msg = data.message;
+        if (!msg) return;
+
+        maxKnownMessageId = Math.max(maxKnownMessageId, msg.id);
+        const updatedConv = upsertLocalConversation(data.conversation, msg);
+        if (updatedConv) {
+          patchConversationItemInDom(updatedConv);
+        }
+
+        const isActiveConv = sub.selectedConversationId === msg.conversation_id;
+        if (isActiveConv) {
+          if (!sub.messages.some((m) => m.id === msg.id)) {
+            sub.messages.push(msg);
+            conversationMessagesCache.set(msg.conversation_id, [...sub.messages]);
+
+            const scroller = document.getElementById('chat-messages-scroller');
+            if (scroller) {
+              const wasNearBottom =
+                scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 160;
+              scroller.querySelector('.latest-target')?.classList.remove('latest-target');
+              scroller.insertAdjacentHTML(
+                'beforeend',
+                renderSingleMessageHtml(msg, true, sub.lastSentMessageId)
+              );
+              initWhatsAppAudioPlayers(scroller, sub);
+              hydrateLinkPreviews().catch(() => {});
+              if (wasNearBottom || msg.sender_type !== 'contact') {
+                scroller.scrollTop = scroller.scrollHeight;
+              }
+            } else {
+              preserveFocusRerender();
+            }
+          }
+          if (msg.sender_type === 'contact') {
+            if (document.visibilityState === 'hidden') {
+              triggerNewMessageNotification(msg.sender_name, msg.body);
+            }
+            apiFetch(`/api/inbox/conversations/${msg.conversation_id}/read`, { method: 'POST' }).catch(() => {});
+          }
+        } else if (msg.sender_type === 'contact') {
+          triggerNewMessageNotification(msg.sender_name, msg.body);
+          showSystemToast(
+            `Mensaje de ${msg.sender_name}`,
+            msg.body || 'Nuevo archivo o nota de voz recibido.',
+            'info'
+          );
+        }
+      } catch {
+        // Ignorar evento malformado
+      }
+    });
+
+    es.addEventListener('message.status', (ev: MessageEvent) => {
+      try {
+        const data = JSON.parse(ev.data) as {
+          messageId: number;
+          conversationId: number;
+          deliveryStatus: 'sent' | 'delivered' | 'read';
+        };
+        const msg = sub.messages.find((m) => m.id === data.messageId);
+        if (msg) {
+          msg.delivery_status = data.deliveryStatus;
+        }
+        const cached = conversationMessagesCache.get(data.conversationId);
+        if (cached) {
+          const cm = cached.find((m) => m.id === data.messageId);
+          if (cm) cm.delivery_status = data.deliveryStatus;
+        }
+        const checkEl = document.querySelector(`[data-delivery-checks="${data.messageId}"]`);
+        if (checkEl) {
+          checkEl.outerHTML = renderDeliveryChecks(data.deliveryStatus, data.messageId);
+        }
+      } catch {}
+    });
+
+    es.addEventListener('message.edited', (ev: MessageEvent) => {
+      try {
+        const data = JSON.parse(ev.data) as { conversationId: number; message: OmnichannelMessage };
+        const idx = sub.messages.findIndex((m) => m.id === data.message.id);
+        if (idx !== -1) {
+          sub.messages[idx] = data.message;
+          if (sub.selectedConversationId === data.conversationId) {
+            conversationMessagesCache.set(data.conversationId, [...sub.messages]);
+            preserveFocusRerender();
+          }
+        }
+      } catch {}
+    });
+
+    es.addEventListener('message.deleted', (ev: MessageEvent) => {
+      try {
+        const data = JSON.parse(ev.data) as {
+          conversationId: number;
+          messageId: number;
+          permanent: boolean;
+        };
+        if (data.permanent) {
+          sub.messages = sub.messages.filter((m) => m.id !== data.messageId);
+        } else {
+          const m = sub.messages.find((x) => x.id === data.messageId);
+          if (m) {
+            m.is_deleted = true;
+            m.body = '🚫 Este mensaje fue eliminado';
+            m.media_type = 'none';
+            m.media_url = '';
+          }
+        }
+        if (sub.selectedConversationId === data.conversationId) {
+          conversationMessagesCache.set(data.conversationId, [...sub.messages]);
+          preserveFocusRerender();
+        }
+      } catch {}
+    });
+
+    es.addEventListener('conversation.update', (ev: MessageEvent) => {
+      try {
+        const data = JSON.parse(ev.data) as { conversationId: number; unreadCount?: number };
+        const conv = sub.conversations.find((c) => c.id === data.conversationId);
+        if (conv && data.unreadCount !== undefined) {
+          conv.unread_count = data.unreadCount;
+          patchConversationItemInDom(conv);
+        }
+      } catch {}
+    });
+
+    es.addEventListener('wa.sync', (ev: MessageEvent) => {
+      try {
+        const st = JSON.parse(ev.data) as WaSyncStatus;
+        sub.waSync = st;
+        const bannerEl = document.getElementById('wa-sync-banner');
+        if (!bannerEl && st.active) {
+          preserveFocusRerender();
+        } else if (bannerEl && st.active) {
+          const { pct, detail, title } = waSyncProgress(st);
+          const titleEl = document.getElementById('wa-sync-title');
+          const detailEl = document.getElementById('wa-sync-detail');
+          const fillEl = document.getElementById('wa-sync-bar-fill');
+          if (titleEl) titleEl.textContent = title;
+          if (detailEl) detailEl.textContent = detail;
+          if (fillEl) fillEl.style.width = `${pct}%`;
+        }
+      } catch {}
+    });
+
+    es.addEventListener('inbox.refresh', async () => {
+      await refreshInbox();
+    });
+  }
+
+  activeVisibilityHandler = () => {
+    if (document.visibilityState === 'visible') {
+      syncIncrementalChanges();
+    }
+  };
+  document.addEventListener('visibilitychange', activeVisibilityHandler);
+
+  // Polling de respaldo ligero cada 30s (solo si la pestaña está visible)
+  activeInboxPollTimer = window.setInterval(async () => {
+    if (!document.querySelector('.inbox-workspace-100vh')) {
+      clearLiveTimers();
+      return;
+    }
+    if (document.visibilityState === 'hidden') return;
+    await syncIncrementalChanges();
+  }, 30000);
 
   // Menú Desplegable de Opciones en PC
   const pcDropdown = document.getElementById('inbox-pc-dropdown-menu');
@@ -3985,17 +5093,291 @@ export function bindOmnichannelInboxEvents(callbacks: {
       // Marcar como leído en segundo plano de manera no bloqueante
       apiFetch(`/api/inbox/conversations/${convId}/read`, { method: 'POST' }).catch(() => {});
     });
+
+    // Menú contextual con clic derecho sobre cada chat (Archivar, Cerrar, Asignar con submenú, Eliminar)
+    btn.addEventListener('contextmenu', (ev) => {
+      const mouseEv = ev as MouseEvent;
+      mouseEv.preventDefault();
+      mouseEv.stopPropagation();
+
+      const convId = Number(btn.getAttribute('data-conv-id'));
+      const conv = sub.conversations.find((c) => c.id === convId);
+      if (!conv) return;
+
+      document.getElementById('m3-conv-context-menu')?.remove();
+      const menu = document.createElement('div');
+      menu.id = 'm3-conv-context-menu';
+      menu.className = 'm3-conv-context-menu';
+      menu.innerHTML = `
+        <button type="button" class="m3-ctx-item" id="ctx-archive-conv">
+          ${svgIcon('folder', 15)}
+          <span>${conv.is_archived ? 'Desarchivar chat' : 'Archivar chat'}</span>
+        </button>
+        <button type="button" class="m3-ctx-item" id="ctx-close-conv">
+          ${svgIcon(conv.is_closed ? 'refresh' : 'checkCircle', 15)}
+          <span>${conv.is_closed ? 'Reabrir chat' : 'Cerrar chat'}</span>
+        </button>
+        <div class="m3-ctx-submenu-parent" id="ctx-assign-parent">
+          <button type="button" class="m3-ctx-item">
+            ${svgIcon('user', 15)}
+            <span style="flex:1;">Asignar a</span>
+            ${svgIcon('chevronRight', 13)}
+          </button>
+          <div class="m3-ctx-submenu" id="ctx-assign-submenu">
+            <button type="button" class="m3-ctx-sub-item js-ctx-assign-user ${!conv.assigned_user_id ? 'active' : ''}" data-user-id="">
+              <span class="m3-ctx-check">${!conv.assigned_user_id ? svgIcon('check', 13) : ''}</span>
+              <span>Sin agente asignado</span>
+            </button>
+            ${sub.users
+              .map(
+                (u) => `
+              <button type="button" class="m3-ctx-sub-item js-ctx-assign-user ${Number(conv.assigned_user_id) === Number(u.id) ? 'active' : ''}" data-user-id="${u.id}">
+                <span class="m3-ctx-check">${Number(conv.assigned_user_id) === Number(u.id) ? svgIcon('check', 13) : ''}</span>
+                <span>${escapeHtml(u.full_name)}</span>
+              </button>
+            `
+              )
+              .join('')}
+          </div>
+        </div>
+        <div class="m3-ctx-divider"></div>
+        <button type="button" class="m3-ctx-item is-danger" id="ctx-delete-conv">
+          ${svgIcon('trash', 15)}
+          <span>Eliminar chat</span>
+        </button>
+      `;
+
+      document.body.appendChild(menu);
+      const rect = menu.getBoundingClientRect();
+      const left = Math.min(mouseEv.clientX, window.innerWidth - rect.width - 12);
+      const top = Math.min(mouseEv.clientY, window.innerHeight - rect.height - 12);
+      menu.style.left = `${Math.max(8, left)}px`;
+      menu.style.top = `${Math.max(8, top)}px`;
+
+      // Si el submenú se sale por la derecha, abrirlo a la izquierda
+      const subEl = menu.querySelector('#ctx-assign-submenu') as HTMLElement | null;
+      if (subEl && left + rect.width + 210 > window.innerWidth) {
+        subEl.classList.add('open-left');
+      }
+
+      const closeCtx = () => {
+        menu.remove();
+        document.removeEventListener('click', outsideHandler);
+      };
+      const outsideHandler = (e: MouseEvent) => {
+        if (!menu.contains(e.target as Node)) closeCtx();
+      };
+      setTimeout(() => document.addEventListener('click', outsideHandler), 0);
+
+      menu.querySelector('#ctx-archive-conv')?.addEventListener('click', async () => {
+        closeCtx();
+        try {
+          const res = await apiFetch<{ conversation: OmnichannelConversation }>(
+            `/api/inbox/conversations/${conv.id}/archive`,
+            { method: 'POST' }
+          );
+          if (res?.conversation) {
+            const idx = sub.conversations.findIndex((c) => c.id === conv.id);
+            if (idx >= 0) sub.conversations[idx] = { ...sub.conversations[idx], ...res.conversation };
+            if (res.conversation.is_archived && sub.selectedConversationId === conv.id) {
+              sub.selectedConversationId = null;
+            }
+          }
+          showSystemToast(
+            res?.conversation?.is_archived ? 'Chat archivado' : 'Chat desarchivado',
+            'Estado de la conversación actualizado.',
+            'info'
+          );
+          rerender();
+        } catch (err: any) {
+          showSystemToast('Error', err.message, 'danger');
+        }
+      });
+
+      menu.querySelector('#ctx-close-conv')?.addEventListener('click', async () => {
+        closeCtx();
+        try {
+          const res = await apiFetch<{ conversation: OmnichannelConversation }>(
+            `/api/inbox/conversations/${conv.id}/close`,
+            { method: 'POST' }
+          );
+          if (res?.conversation) {
+            const idx = sub.conversations.findIndex((c) => c.id === conv.id);
+            if (idx >= 0) sub.conversations[idx] = { ...sub.conversations[idx], ...res.conversation };
+          }
+          showSystemToast(
+            res?.conversation?.is_closed ? 'Chat cerrado' : 'Chat reabierto',
+            'El estado del chat fue actualizado.',
+            'info'
+          );
+          rerender();
+        } catch (err: any) {
+          showSystemToast('Error', err.message, 'danger');
+        }
+      });
+
+      menu.querySelectorAll('.js-ctx-assign-user').forEach((uBtn) => {
+        uBtn.addEventListener('click', async () => {
+          const rawUid = uBtn.getAttribute('data-user-id') || '';
+          const assigned_user_id = rawUid ? Number(rawUid) : null;
+          closeCtx();
+          try {
+            await apiFetch(`/api/inbox/conversations/${conv.id}/tags`, {
+              method: 'PUT',
+              body: JSON.stringify({ assigned_user_id }),
+            });
+            conv.assigned_user_id = assigned_user_id;
+            showSystemToast('Agente asignado', 'La asignación del chat se actualizó correctamente.', 'success');
+            rerender();
+          } catch (err: any) {
+            showSystemToast('Error al asignar', err.message, 'danger');
+          }
+        });
+      });
+
+      menu.querySelector('#ctx-delete-conv')?.addEventListener('click', async () => {
+        closeCtx();
+        const confirmed = await showSystemConfirmModal({
+          title: '¿Eliminar conversación?',
+          description: `Se eliminará permanentemente el chat con ${conv.contact_name} y todo su historial.`,
+          confirmLabel: 'Sí, eliminar',
+          cancelLabel: 'Cancelar',
+          danger: true,
+        });
+        if (!confirmed) return;
+        try {
+          await apiFetch(`/api/inbox/conversations/${conv.id}`, { method: 'DELETE' });
+          sub.conversations = sub.conversations.filter((c) => c.id !== conv.id);
+          if (sub.selectedConversationId === conv.id) sub.selectedConversationId = null;
+          showSystemToast('Chat eliminado', 'La conversación fue eliminada.', 'info');
+          rerender();
+        } catch (err: any) {
+          showSystemToast('Error al eliminar', err.message, 'danger');
+        }
+      });
+    });
   });
 
-  // Abrir / Cerrar Drawer Lateral de Notas Aparte y Etiquetas
-  document.getElementById('btn-toggle-side-drawer-notes')?.addEventListener('click', () => {
-    sub.sideDrawerTab = sub.sideDrawerTab === 'notes' ? 'none' : 'notes';
+  // Aplicar clase para evitar re-animar todo el offcanvas al cambiar de pestaña
+  const drawerEl = document.querySelector('.chat-side-drawer.m3-offcanvas') as HTMLElement | null;
+  if (drawerEl && (window as any).__skipDrawerEnterAnim) {
+    drawerEl.classList.add('no-enter-anim');
+  }
+  (window as any).__skipDrawerEnterAnim = false;
+
+  // Abrir / Cerrar Offcanvas M3 de Detalles del Chat (Perfil, Galería, Próximamente)
+  document.getElementById('btn-toggle-chat-details')?.addEventListener('click', () => {
+    (window as any).__skipDrawerEnterAnim = false;
+    sub.sideDrawerTab = sub.sideDrawerTab === 'none' ? 'profile' : 'none';
     rerender();
   });
 
-  document.getElementById('btn-toggle-side-drawer-tags')?.addEventListener('click', () => {
-    sub.sideDrawerTab = sub.sideDrawerTab === 'tags' ? 'none' : 'tags';
-    rerender();
+  // Control explícito Bot Activo / Bot Pausado (Handoff Humano)
+  document.getElementById('btn-toggle-conv-bot')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget as HTMLButtonElement;
+    const convId = Number(btn.getAttribute('data-conv-id'));
+    const currentlyEnabled = btn.getAttribute('data-bot-enabled') === '1';
+    const nextEnabled = !currentlyEnabled;
+    try {
+      await apiFetch(`/api/inbox/conversations/${convId}/bot-toggle`, {
+        method: 'PUT',
+        body: JSON.stringify({ bot_enabled: nextEnabled }),
+      });
+      const targetConv = sub.conversations.find((c) => c.id === convId);
+      if (targetConv) targetConv.bot_enabled = nextEnabled;
+      showSystemToast(
+        nextEnabled ? 'Bot Reactivado' : 'Control Humano Activo',
+        nextEnabled
+          ? 'El Bot CRM volverá a responder automáticamente en este chat.'
+          : 'El Bot fue pausado para que atiendas personalmente.',
+        nextEnabled ? 'success' : 'info'
+      );
+      await refreshInbox();
+    } catch (err) {
+      showSystemToast('Error', (err as Error).message, 'danger');
+    }
+  });
+
+  // Creación rápida de Ticket desde el Inbox con tarjeta embebida (Modal Global del Sistema)
+  document.getElementById('btn-quick-create-ticket')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget as HTMLButtonElement;
+    const convId = Number(btn.getAttribute('data-conv-id'));
+    const conv = sub.conversations.find((c) => c.id === convId);
+    if (!conv) return;
+    const form = await showSystemFormModal({
+      title: `Crear Ticket — ${conv.contact_name}`,
+      subtitle: 'El ticket aparecerá como tarjeta embebida dentro del hilo del chat',
+      icon: 'ticket',
+      confirmLabel: 'Crear Ticket',
+      fields: [
+        {
+          name: 'subject',
+          label: 'Asunto del ticket',
+          value: conv.last_message_text ? conv.last_message_text.slice(0, 70) : `Soporte - ${conv.contact_name}`,
+          required: true,
+        },
+        {
+          name: 'priority',
+          label: 'Prioridad',
+          type: 'select',
+          value: 'medium',
+          options: [
+            { value: 'low', label: 'Baja' },
+            { value: 'medium', label: 'Media' },
+            { value: 'high', label: 'Alta' },
+            { value: 'critical', label: 'Crítica' },
+          ],
+        },
+        { name: 'category', label: 'Categoría', value: 'Soporte' },
+        { name: 'description', label: 'Descripción', type: 'textarea', value: conv.last_message_text || '' },
+      ],
+    });
+    if (!form || !form.subject) return;
+    try {
+      await apiFetch('/api/tickets', {
+        method: 'POST',
+        body: JSON.stringify({
+          subject: form.subject,
+          description: form.description || '',
+          category: form.category || 'Soporte',
+          priority: form.priority || 'medium',
+          source_channel: conv.channel,
+          conversation_id: conv.id,
+        }),
+      });
+      showSystemToast('Ticket Creado', `Se creó el ticket "${form.subject}" y se vinculó al chat.`, 'success');
+      await refreshInbox();
+    } catch (err) {
+      showSystemToast('Error al crear ticket', (err as Error).message, 'danger');
+    }
+  });
+
+  document.querySelectorAll('.js-open-profile-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      (window as any).__skipDrawerEnterAnim = sub.sideDrawerTab !== 'none';
+      sub.sideDrawerTab = 'profile';
+      rerender();
+    });
+  });
+
+  document.querySelectorAll('.js-switch-drawer-tab').forEach((tabBtn) => {
+    tabBtn.addEventListener('click', () => {
+      const targetTab = tabBtn.getAttribute('data-tab') as 'profile' | 'gallery' | 'soon' | null;
+      if (!targetTab || sub.sideDrawerTab === targetTab) return;
+      (window as any).__skipDrawerEnterAnim = true;
+      sub.sideDrawerTab = targetTab;
+      rerender();
+    });
+  });
+
+  document.querySelectorAll('.js-gallery-filter').forEach((filterBtn) => {
+    filterBtn.addEventListener('click', () => {
+      const f = filterBtn.getAttribute('data-filter') as 'all' | 'image' | 'video' | 'document' | null;
+      if (!f) return;
+      (window as any).__skipDrawerEnterAnim = true;
+      sub.galleryFilter = f;
+      rerender();
+    });
   });
 
   document.getElementById('btn-close-side-drawer')?.addEventListener('click', () => {
@@ -4010,6 +5392,125 @@ export function bindOmnichannelInboxEvents(callbacks: {
 
   document.getElementById('btn-drawer-open-tag-crud')?.addEventListener('click', () => {
     openTagsManagerModal({ sub, apiFetch, refreshInbox });
+  });
+
+  // Subir / cambiar foto del contacto en el Offcanvas (Pestaña Perfil)
+  const profileAvatarInput = document.getElementById('profile-avatar-file-input') as HTMLInputElement | null;
+  profileAvatarInput?.addEventListener('change', async () => {
+    const file = profileAvatarInput.files?.[0];
+    if (!file) return;
+    try {
+      const dataUrl = await readLocalFileAsDataUrl(file);
+      const hiddenInput = document.getElementById('profile-avatar-url-hidden') as HTMLInputElement | null;
+      if (hiddenInput) hiddenInput.value = dataUrl;
+      const circle = document.querySelector('.m3-profile-avatar-circle');
+      if (circle) {
+        circle.innerHTML = `<img src="${dataUrl}" alt="Avatar" id="profile-avatar-preview-img" />`;
+      }
+    } catch (err: any) {
+      showSystemToast('Error con la foto', err.message || 'No se pudo cargar la imagen', 'danger');
+    }
+  });
+
+  // Guardar contacto (nombre, teléfono/handle y foto)
+  document.getElementById('form-save-contact-profile')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const conv = sub.conversations.find((c) => c.id === sub.selectedConversationId);
+    if (!conv) return;
+    const nameInput = document.getElementById('profile-contact-name') as HTMLInputElement | null;
+    const handleInput = document.getElementById('profile-contact-handle') as HTMLInputElement | null;
+    const avatarInput = document.getElementById('profile-avatar-url-hidden') as HTMLInputElement | null;
+    const contact_name = nameInput?.value.trim() || '';
+    if (!contact_name) return;
+
+    try {
+      const res = await apiFetch<{ conversation: OmnichannelConversation }>(
+        `/api/inbox/conversations/${conv.id}/profile`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            contact_name,
+            contact_handle: handleInput?.value.trim() || conv.contact_handle,
+            avatar_url: avatarInput?.value || conv.avatar_url || '',
+          }),
+        }
+      );
+      if (res?.conversation) {
+        const idx = sub.conversations.findIndex((c) => c.id === conv.id);
+        if (idx >= 0) sub.conversations[idx] = { ...sub.conversations[idx], ...res.conversation };
+      }
+      showSystemToast('Contacto guardado', 'El perfil del contacto se actualizó correctamente.', 'success');
+      rerender();
+    } catch (err: any) {
+      showSystemToast('Error guardando contacto', err.message, 'danger');
+    }
+  });
+
+  // Reacciones rápidas en burbujas (abrir selector y alternar reacción)
+  document.querySelectorAll('.js-open-react-picker').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const msgId = btn.getAttribute('data-id');
+      document.querySelectorAll('.m3-react-popover.open').forEach((p) => {
+        if (p.getAttribute('data-react-menu') !== msgId) p.classList.remove('open');
+      });
+      const menu = document.querySelector(`.m3-react-popover[data-react-menu="${msgId}"]`);
+      menu?.classList.toggle('open');
+    });
+  });
+
+  document.querySelectorAll('.js-toggle-reaction').forEach((btn) => {
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const msgId = Number(btn.getAttribute('data-id'));
+      const emoji = btn.getAttribute('data-emoji') || '';
+      if (!msgId || !emoji) return;
+      try {
+        const res = await apiFetch<{ message: OmnichannelMessage }>(
+          `/api/inbox/messages/${msgId}/react`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ emoji }),
+          }
+        );
+        if (res?.message) {
+          const idx = sub.messages.findIndex((m) => m.id === msgId);
+          if (idx >= 0) sub.messages[idx] = { ...sub.messages[idx], ...res.message };
+        }
+        rerender();
+      } catch (err: any) {
+        showSystemToast('Error al reaccionar', err.message, 'danger');
+      }
+    });
+  });
+
+  // Fijar / desfijar mensaje en el chat
+  document.querySelectorAll('.js-pin-msg').forEach((btn) => {
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const msgId = Number(btn.getAttribute('data-id'));
+      if (!msgId) return;
+      try {
+        const res = await apiFetch<{ message: OmnichannelMessage }>(
+          `/api/inbox/messages/${msgId}/pin`,
+          { method: 'POST' }
+        );
+        if (res?.message) {
+          const idx = sub.messages.findIndex((m) => m.id === msgId);
+          if (idx >= 0) sub.messages[idx] = { ...sub.messages[idx], ...res.message };
+          showSystemToast(
+            res.message.is_pinned ? 'Mensaje fijado' : 'Mensaje desfijado',
+            res.message.is_pinned
+              ? 'El mensaje quedó fijado en la parte superior del chat.'
+              : 'Se quitó el fijado del mensaje.',
+            'info'
+          );
+        }
+        rerender();
+      } catch (err: any) {
+        showSystemToast('Error al fijar mensaje', err.message, 'danger');
+      }
+    });
   });
 
   // Asignar / quitar etiqueta a la conversación activa
@@ -4222,13 +5723,517 @@ export function bindOmnichannelInboxEvents(callbacks: {
   // COMPOSITOR CON ADJUNTOS DIRECTOS Y COMANDOS SLASH (/) PARA RESPUESTAS RÁPIDAS
   // ==========================================================================
   const composerTextarea = document.getElementById('chat-composer-input') as HTMLTextAreaElement | null;
+  const formatBubble = document.getElementById('m3-format-bubble') as HTMLElement | null;
+
+  const updateFormatBubbleVisibility = () => {
+    if (!composerTextarea || !formatBubble) return;
+    const start = composerTextarea.selectionStart || 0;
+    const end = composerTextarea.selectionEnd || 0;
+    const hasSelection = end > start && composerTextarea.value.slice(start, end).trim().length > 0;
+    formatBubble.style.display = hasSelection ? 'inline-flex' : 'none';
+  };
+
+  composerTextarea?.addEventListener('mouseup', updateFormatBubbleVisibility);
+  composerTextarea?.addEventListener('keyup', updateFormatBubbleVisibility);
+  composerTextarea?.addEventListener('select', updateFormatBubbleVisibility);
+  composerTextarea?.addEventListener('blur', () => {
+    setTimeout(() => {
+      if (document.activeElement?.closest('#m3-format-bubble')) return;
+      if (formatBubble) formatBubble.style.display = 'none';
+    }, 140);
+  });
+
+  document.querySelectorAll('.js-apply-text-fmt').forEach((btn) => {
+    btn.addEventListener('mousedown', (ev) => ev.preventDefault());
+    btn.addEventListener('click', () => {
+      if (!composerTextarea) return;
+      const fmt = btn.getAttribute('data-fmt');
+      const start = composerTextarea.selectionStart || 0;
+      const end = composerTextarea.selectionEnd || 0;
+      const selected = composerTextarea.value.slice(start, end);
+      if (!selected) return;
+
+      let wrapped = selected;
+      if (fmt === 'bold') {
+        wrapped = `*${selected}*`;
+      } else if (fmt === 'italic') {
+        wrapped = `_${selected}_`;
+      } else if (fmt === 'strike') {
+        wrapped = `~${selected}~`;
+      } else if (fmt === 'code') {
+        wrapped = selected.includes('\n') ? `\`\`\`\n${selected}\n\`\`\`` : `\`${selected}\``;
+      } else if (fmt === 'list') {
+        wrapped = selected
+          .split('\n')
+          .map((line) => (line.startsWith('- ') ? line.slice(2) : `- ${line}`))
+          .join('\n');
+      } else if (fmt === 'paragraph') {
+        wrapped = selected
+          .split('\n')
+          .map((line) => (line.startsWith('> ') ? line.slice(2) : `> ${line}`))
+          .join('\n');
+      }
+
+      composerTextarea.value =
+        composerTextarea.value.slice(0, start) + wrapped + composerTextarea.value.slice(end);
+      composerTextarea.focus();
+      composerTextarea.selectionStart = start;
+      composerTextarea.selectionEnd = start + wrapped.length;
+      composerTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+      if (formatBubble) formatBubble.style.display = 'none';
+    });
+  });
   const composerForm = document.getElementById('chat-composer-form') as HTMLFormElement | null;
   const slashPopover = document.getElementById('slash-command-popover') as HTMLElement | null;
   const slashList = document.getElementById('slash-command-list') as HTMLElement | null;
   const directFileInput = document.getElementById('chat-direct-file-input') as HTMLInputElement | null;
 
-  document.getElementById('btn-attach-media-file')?.addEventListener('click', () => {
-    directFileInput?.click();
+  const attachMenu = document.getElementById('m3-attach-card-menu') as HTMLElement | null;
+  const emojiPopover = document.getElementById('m3-ios-emoji-popover') as HTMLElement | null;
+  const emojiBody = document.getElementById('m3-ios-emoji-body') as HTMLElement | null;
+
+  document.getElementById('btn-attach-media-file')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (emojiPopover) emojiPopover.style.display = 'none';
+    if (attachMenu) {
+      attachMenu.style.display = attachMenu.style.display === 'none' ? 'grid' : 'none';
+    }
+  });
+
+  // Opciones del menú desplegable tipo Card (Cámara, Imagen/Video, Documento, Ubicación)
+  document.querySelector('.js-attach-opt-media')?.addEventListener('click', () => {
+    if (attachMenu) attachMenu.style.display = 'none';
+    if (directFileInput) {
+      directFileInput.accept = 'image/*,video/*';
+      directFileInput.click();
+    }
+  });
+
+  document.querySelector('.js-attach-opt-doc')?.addEventListener('click', () => {
+    if (attachMenu) attachMenu.style.display = 'none';
+    if (directFileInput) {
+      directFileInput.accept = '.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip,.rar,.csv';
+      directFileInput.click();
+    }
+  });
+
+  // Modal de Cámara con detalles en vivo
+  document.querySelector('.js-attach-opt-camera')?.addEventListener('click', async () => {
+    if (attachMenu) attachMenu.style.display = 'none';
+    const conv = sub.conversations.find((c) => c.id === sub.selectedConversationId);
+    if (!conv) return;
+
+    document.getElementById('m3-camera-modal')?.remove();
+    const modal = document.createElement('div');
+    modal.id = 'm3-camera-modal';
+    modal.className = 'm3-modal-overlay';
+    modal.innerHTML = `
+      <div class="m3-modal-card m3-camera-modal-card">
+        <div class="m3-modal-header">
+          <div style="display:flex;align-items:center;gap:0.5rem;">
+            <span class="m3-modal-icon-badge">${svgIcon('camera', 17)}</span>
+            <div>
+              <strong style="font-size:0.95rem;display:block;">Cámara en vivo</strong>
+              <span id="m3-cam-details-label" style="font-size:0.72rem;color:var(--text-muted);">Iniciando sensor de cámara...</span>
+            </div>
+          </div>
+          <button type="button" class="m3-icon-close-btn" id="m3-cam-close">${svgIcon('close', 16)}</button>
+        </div>
+        <div class="m3-camera-viewport">
+          <video id="m3-cam-video" autoplay playsinline muted></video>
+          <img id="m3-cam-preview-img" style="display:none;" alt="Foto capturada" />
+          <canvas id="m3-cam-canvas" style="display:none;"></canvas>
+        </div>
+        <div class="m3-camera-specs-bar" id="m3-cam-specs-bar">
+          <span class="m3-cam-spec-pill" id="m3-cam-res-pill">Resolución: --</span>
+          <span class="m3-cam-spec-pill" id="m3-cam-facing-pill">Modo: Frontal / Web</span>
+        </div>
+        <div class="m3-camera-footer" id="m3-cam-footer-live">
+          <button type="button" class="btn btn-secondary btn-sm" id="m3-cam-switch" title="Cambiar cámara">
+            ${svgIcon('rotateCw', 15)}
+            <span>Voltear</span>
+          </button>
+          <button type="button" class="btn btn-primary" id="m3-cam-capture">
+            ${svgIcon('camera', 16)}
+            <span>Tomar foto</span>
+          </button>
+        </div>
+        <div class="m3-camera-footer" id="m3-cam-footer-captured" style="display:none;">
+          <button type="button" class="btn btn-secondary" id="m3-cam-retake">
+            ${svgIcon('undo', 15)}
+            <span>Retomar</span>
+          </button>
+          <button type="button" class="btn btn-primary" id="m3-cam-send">
+            ${svgIcon('send', 15)}
+            <span>Enviar foto</span>
+          </button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+
+    let stream: MediaStream | null = null;
+    let facingMode: 'user' | 'environment' = 'environment';
+    let capturedDataUrl = '';
+    const videoEl = document.getElementById('m3-cam-video') as HTMLVideoElement;
+    const previewImg = document.getElementById('m3-cam-preview-img') as HTMLImageElement;
+    const canvasEl = document.getElementById('m3-cam-canvas') as HTMLCanvasElement;
+    const detailsEl = document.getElementById('m3-cam-details-label') as HTMLElement;
+    const resPill = document.getElementById('m3-cam-res-pill') as HTMLElement;
+    const facingPill = document.getElementById('m3-cam-facing-pill') as HTMLElement;
+    const footerLive = document.getElementById('m3-cam-footer-live') as HTMLElement;
+    const footerCaptured = document.getElementById('m3-cam-footer-captured') as HTMLElement;
+
+    const stopStream = () => {
+      stream?.getTracks().forEach((t) => t.stop());
+      stream = null;
+    };
+
+    const startCamera = async () => {
+      stopStream();
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: facingMode }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false,
+        });
+        videoEl.srcObject = stream;
+        const track = stream.getVideoTracks()[0];
+        const settings = track?.getSettings?.() || {};
+        detailsEl.textContent = track?.label || 'Cámara activa';
+        resPill.textContent = `Resolución: ${settings.width || 1280}×${settings.height || 720}`;
+        facingPill.textContent = `Cámara: ${facingMode === 'environment' ? 'Trasera' : 'Frontal'}`;
+      } catch (err: any) {
+        detailsEl.textContent = 'No se pudo acceder a la cámara';
+        resPill.textContent = 'Permiso denegado o sin cámara';
+        showSystemToast('Cámara no disponible', err?.message || 'Verifica los permisos de cámara del navegador.', 'warning');
+      }
+    };
+
+    startCamera();
+
+    const closeModal = () => {
+      stopStream();
+      modal.remove();
+    };
+    document.getElementById('m3-cam-close')?.addEventListener('click', closeModal);
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) closeModal();
+    });
+
+    document.getElementById('m3-cam-switch')?.addEventListener('click', () => {
+      facingMode = facingMode === 'environment' ? 'user' : 'environment';
+      startCamera();
+    });
+
+    document.getElementById('m3-cam-capture')?.addEventListener('click', () => {
+      if (!videoEl.videoWidth) return;
+      canvasEl.width = videoEl.videoWidth;
+      canvasEl.height = videoEl.videoHeight;
+      const ctx = canvasEl.getContext('2d');
+      ctx?.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
+      capturedDataUrl = canvasEl.toDataURL('image/jpeg', 0.9);
+      previewImg.src = capturedDataUrl;
+      videoEl.style.display = 'none';
+      previewImg.style.display = 'block';
+      footerLive.style.display = 'none';
+      footerCaptured.style.display = 'flex';
+      resPill.textContent = `Captura: ${canvasEl.width}×${canvasEl.height} · JPEG`;
+    });
+
+    document.getElementById('m3-cam-retake')?.addEventListener('click', () => {
+      capturedDataUrl = '';
+      previewImg.style.display = 'none';
+      videoEl.style.display = 'block';
+      footerCaptured.style.display = 'none';
+      footerLive.style.display = 'flex';
+    });
+
+    document.getElementById('m3-cam-send')?.addEventListener('click', async () => {
+      if (!capturedDataUrl) return;
+      try {
+        const res = await apiFetch<{ success: boolean; message?: OmnichannelMessage }>(
+          `/api/inbox/conversations/${conv.id}/messages`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              body: '',
+              sender: 'agent',
+              media_type: 'image',
+              media_url: capturedDataUrl,
+              media_filename: `camara_${Date.now()}.jpg`,
+              media_mimetype: 'image/jpeg',
+            }),
+          }
+        );
+        if (res?.message?.id) sub.lastSentMessageId = res.message.id;
+        closeModal();
+        await refreshInbox();
+      } catch (err: any) {
+        showSystemToast('Error enviando foto', err.message, 'danger');
+      }
+    });
+  });
+
+  // Modal de Ubicación (GPS o coordenadas/enlace)
+  document.querySelector('.js-attach-opt-location')?.addEventListener('click', () => {
+    if (attachMenu) attachMenu.style.display = 'none';
+    const conv = sub.conversations.find((c) => c.id === sub.selectedConversationId);
+    if (!conv) return;
+
+    document.getElementById('m3-location-modal')?.remove();
+    const modal = document.createElement('div');
+    modal.id = 'm3-location-modal';
+    modal.className = 'm3-modal-overlay';
+    modal.innerHTML = `
+      <form class="m3-modal-card" id="m3-location-form" style="max-width:420px;">
+        <div class="m3-modal-header">
+          <div style="display:flex;align-items:center;gap:0.5rem;">
+            <span class="m3-modal-icon-badge" style="background:rgba(239,68,68,0.12);color:#ef4444;">${svgIcon('mapPin', 17)}</span>
+            <div>
+              <strong style="font-size:0.95rem;display:block;">Enviar ubicación</strong>
+              <span style="font-size:0.72rem;color:var(--text-muted);">Se mostrará como tarjeta interactiva en el chat</span>
+            </div>
+          </div>
+          <button type="button" class="m3-icon-close-btn" id="m3-loc-close">${svgIcon('close', 16)}</button>
+        </div>
+        <div style="padding:1rem;display:flex;flex-direction:column;gap:0.75rem;">
+          <button type="button" class="btn btn-secondary btn-sm" id="m3-loc-detect-gps">
+            ${svgIcon('mapPin', 14)}
+            <span>Detectar mi ubicación actual (GPS)</span>
+          </button>
+          <div class="m3-field-group">
+            <label class="m3-field-label" for="m3-loc-coords-input">Coordenadas o enlace de Google Maps</label>
+            <input type="text" id="m3-loc-coords-input" class="form-control m3-input" placeholder="-12.0464, -77.0428 o https://maps.google.com/..." required />
+          </div>
+          <div class="m3-field-group">
+            <label class="m3-field-label" for="m3-loc-note-input">Referencia o dirección (opcional)</label>
+            <input type="text" id="m3-loc-note-input" class="form-control m3-input" placeholder="Ej. Oficina Central, Av. Principal 123" />
+          </div>
+        </div>
+        <div class="m3-camera-footer">
+          <button type="button" class="btn btn-secondary" id="m3-loc-cancel">Cancelar</button>
+          <button type="submit" class="btn btn-primary">
+            ${svgIcon('send', 15)}
+            <span>Enviar ubicación</span>
+          </button>
+        </div>
+      </form>
+    `;
+    document.body.appendChild(modal);
+
+    const coordsInput = document.getElementById('m3-loc-coords-input') as HTMLInputElement;
+    const noteInput = document.getElementById('m3-loc-note-input') as HTMLInputElement;
+    const closeLoc = () => modal.remove();
+    document.getElementById('m3-loc-close')?.addEventListener('click', closeLoc);
+    document.getElementById('m3-loc-cancel')?.addEventListener('click', closeLoc);
+    modal.addEventListener('click', (e) => { if (e.target === modal) closeLoc(); });
+
+    document.getElementById('m3-loc-detect-gps')?.addEventListener('click', () => {
+      if (!navigator.geolocation) {
+        showSystemToast('GPS no disponible', 'Tu navegador no soporta geolocalización.', 'warning');
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          coordsInput.value = `${pos.coords.latitude.toFixed(6)}, ${pos.coords.longitude.toFixed(6)}`;
+        },
+        (err) => {
+          showSystemToast('Ubicación no obtenida', err.message, 'warning');
+        }
+      );
+    });
+
+    document.getElementById('m3-location-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const rawCoords = coordsInput.value.trim();
+      if (!rawCoords) return;
+      const note = noteInput.value.trim();
+      const mapText = rawCoords.startsWith('http')
+        ? `${note ? `${note}\n` : ''}${rawCoords}`
+        : `${note ? `${note}\n` : ''}https://www.google.com/maps?q=${encodeURIComponent(rawCoords)}`;
+      try {
+        const res = await apiFetch<{ success: boolean; message?: OmnichannelMessage }>(
+          `/api/inbox/conversations/${conv.id}/messages`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ body: mapText, sender: 'agent' }),
+          }
+        );
+        if (res?.message?.id) sub.lastSentMessageId = res.message.id;
+        closeLoc();
+        await refreshInbox();
+      } catch (err: any) {
+        showSystemToast('Error enviando ubicación', err.message, 'danger');
+      }
+    });
+  });
+
+  // Galería de Emoticones estilo iOS (Apple Emoji CDN + fallback) y Stickers
+  const emojiToAppleHex = (emoji: string): string => {
+    const cps: string[] = [];
+    for (const ch of emoji) {
+      const cp = ch.codePointAt(0);
+      if (cp && cp !== 0xfe0f) cps.push(cp.toString(16));
+    }
+    return cps.join('-');
+  };
+
+  const IOS_EMOJI_GROUPS: Array<{ label: string; emojis: string[] }> = [
+    {
+      label: 'Frecuentes',
+      emojis: ['😀', '😂', '🥹', '😍', '🥰', '😎', '🤩', '🥳', '🙏', '👍', '❤️', '🔥', '✨', '🎉', '👏', '💯', '🤝', '🚀', '✅', '💬', '🙌'],
+    },
+    {
+      label: 'Caritas',
+      emojis: ['😊', '😁', '😅', '🤣', '😉', '😌', '🤗', '🤔', '🤨', '😐', '😮', '😢', '😭', '😤', '🤯', '😴', '😇', '🙃', '😜', '🤓', '🥺'],
+    },
+    {
+      label: 'Gestos',
+      emojis: ['👋', '👌', '✌️', '🤞', '🤟', '🤙', '💪', '👀', '🫶', '👏', '🙌', '🤲', '✍️', '🙏'],
+    },
+    {
+      label: 'Corazones y Símbolos',
+      emojis: ['❤️', '🧡', '💛', '💚', '💙', '💜', '🖤', '🤍', '💖', '💝', '⭐', '🌟', '⚡', '💥'],
+    },
+    {
+      label: 'Negocios y Envíos',
+      emojis: ['💼', '📦', '🚚', '📍', '📞', '💳', '🧾', '📊', '📈', '💎', '🛍️', '🎁', '🕒', '📌'],
+    },
+  ];
+
+  const CRM_STICKERS: Array<{ id: string; label: string; svg: string }> = [
+    {
+      id: 'gracias',
+      label: '¡Gracias!',
+      svg: `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180"><rect width="180" height="180" rx="36" fill="#EEF2FF"/><circle cx="90" cy="74" r="34" fill="#3B66F5"/><path d="M76 74l10 10 20-22" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/><text x="90" y="142" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="24" fill="#1E293B">¡GRACIAS!</text></svg>`,
+    },
+    {
+      id: 'hola',
+      label: '¡Hola!',
+      svg: `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180"><rect width="180" height="180" rx="36" fill="#ECFDF5"/><circle cx="90" cy="72" r="34" fill="#10B981"/><text x="90" y="84" text-anchor="middle" font-size="34">👋</text><text x="90" y="142" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="24" fill="#065F46">¡HOLA!</text></svg>`,
+    },
+    {
+      id: 'enviado',
+      label: '¡En camino!',
+      svg: `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180"><rect width="180" height="180" rx="36" fill="#FFF7ED"/><circle cx="90" cy="72" r="34" fill="#F97316"/><text x="90" y="84" text-anchor="middle" font-size="34">🚀</text><text x="90" y="142" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="22" fill="#9A3412">¡EN CAMINO!</text></svg>`,
+    },
+    {
+      id: 'ok',
+      label: '¡Perfecto!',
+      svg: `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180"><rect width="180" height="180" rx="36" fill="#F5F3FF"/><circle cx="90" cy="72" r="34" fill="#8B5CF6"/><text x="90" y="84" text-anchor="middle" font-size="34">👍</text><text x="90" y="142" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="22" fill="#5B21B6">¡PERFECTO!</text></svg>`,
+    },
+  ];
+
+  let activePickerTab: 'emojis' | 'stickers' = 'emojis';
+  const renderIosEmojiPickerContent = () => {
+    if (!emojiBody) return;
+    if (activePickerTab === 'emojis') {
+      emojiBody.innerHTML = IOS_EMOJI_GROUPS.map(
+        (g) => `
+          <div class="m3-ios-cat-block">
+            <span class="m3-ios-cat-label">${g.label}</span>
+            <div class="m3-ios-emoji-grid">
+              ${g.emojis
+                .map((em) => {
+                  const hex = emojiToAppleHex(em);
+                  const imgUrl = `https://cdn.jsdelivr.net/npm/emoji-datasource-apple@15.1.2/img/apple/64/${hex}.png`;
+      return `<button type="button" class="m3-ios-emoji-btn js-insert-ios-emoji" data-emoji="${em}" title="${em}"><img src="${imgUrl}" alt="${em}" loading="lazy" onerror="this.replaceWith(document.createTextNode('${em}'))" /></button>`;
+                })
+                .join('')}
+            </div>
+          </div>
+        `
+      ).join('');
+      emojiBody.querySelectorAll('.js-insert-ios-emoji').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const em = btn.getAttribute('data-emoji') || '';
+          if (!composerTextarea || !em) return;
+          const start = composerTextarea.selectionStart || composerTextarea.value.length;
+          const end = composerTextarea.selectionEnd || composerTextarea.value.length;
+          composerTextarea.value =
+            composerTextarea.value.slice(0, start) + em + composerTextarea.value.slice(end);
+          composerTextarea.focus();
+          composerTextarea.selectionStart = composerTextarea.selectionEnd = start + em.length;
+          composerTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+      });
+    } else {
+      emojiBody.innerHTML = `
+        <div class="m3-ios-stickers-grid">
+          ${CRM_STICKERS.map((st) => {
+            const dataUri = `data:image/svg+xml;utf8,${encodeURIComponent(st.svg)}`;
+      return `
+              <button type="button" class="m3-ios-sticker-btn js-send-crm-sticker" data-sticker-uri="${dataUri}" title="Enviar sticker ${st.label}">
+                <img src="${dataUri}" alt="${st.label}" />
+              </button>
+            `;
+          }).join('')}
+        </div>
+      `;
+      emojiBody.querySelectorAll('.js-send-crm-sticker').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const uri = btn.getAttribute('data-sticker-uri') || '';
+          const conv = sub.conversations.find((c) => c.id === sub.selectedConversationId);
+          if (!uri || !conv) return;
+          if (emojiPopover) emojiPopover.style.display = 'none';
+          try {
+            const res = await apiFetch<{ success: boolean; message?: OmnichannelMessage }>(
+              `/api/inbox/conversations/${conv.id}/messages`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  body: '',
+                  sender: 'agent',
+                  media_type: 'sticker',
+                  media_url: uri,
+                  media_filename: 'sticker.svg',
+                  media_mimetype: 'image/svg+xml',
+                }),
+              }
+            );
+            if (res?.message?.id) sub.lastSentMessageId = res.message.id;
+            await refreshInbox();
+          } catch (err: any) {
+            showSystemToast('Error enviando sticker', err.message, 'danger');
+          }
+        });
+      });
+    }
+  };
+
+  document.getElementById('btn-composer-emoji-picker')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (attachMenu) attachMenu.style.display = 'none';
+    if (!emojiPopover) return;
+    const isHidden = emojiPopover.style.display === 'none';
+    emojiPopover.style.display = isHidden ? 'flex' : 'none';
+    if (isHidden) renderIosEmojiPickerContent();
+  });
+
+  document.querySelectorAll('.js-ios-picker-tab').forEach((tab) => {
+    tab.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const t = tab.getAttribute('data-picker-tab') as 'emojis' | 'stickers' | null;
+      if (!t) return;
+      activePickerTab = t;
+      document.querySelectorAll('.js-ios-picker-tab').forEach((b) =>
+        b.classList.toggle('active', b === tab)
+      );
+      renderIosEmojiPickerContent();
+    });
+  });
+
+  document.addEventListener('click', (ev) => {
+    const target = ev.target as HTMLElement | null;
+    if (attachMenu && attachMenu.style.display !== 'none' && !target?.closest('#m3-attach-card-menu') && !target?.closest('#btn-attach-media-file')) {
+      attachMenu.style.display = 'none';
+    }
+    if (emojiPopover && emojiPopover.style.display !== 'none' && !target?.closest('#m3-ios-emoji-popover') && !target?.closest('#btn-composer-emoji-picker')) {
+      emojiPopover.style.display = 'none';
+    }
   });
 
   directFileInput?.addEventListener('change', async () => {
@@ -4447,7 +6452,9 @@ export function bindOmnichannelInboxEvents(callbacks: {
 
   const handleVoiceRecording = async () => {
     const actionBtn = document.getElementById('btn-chat-action');
-    if (!actionBtn) return;
+    const composerFormEl = document.getElementById('chat-composer-form') as HTMLElement | null;
+    const composerArea = document.querySelector('.chat-composer-area');
+    if (!actionBtn || !composerFormEl || !composerArea) return;
 
     if (isRecordingAudio) {
       if (activeMediaRecorder && activeMediaRecorder.state !== 'inactive') {
@@ -4461,6 +6468,13 @@ export function bindOmnichannelInboxEvents(callbacks: {
       return;
     }
 
+    let sendImmediatelyOnStop = false;
+
+    const restoreComposerInitialState = () => {
+      document.getElementById('m3-voice-recorder-card')?.remove();
+      composerFormEl.style.display = 'flex';
+    };
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       activeMediaRecorder = new MediaRecorder(stream);
@@ -4468,24 +6482,33 @@ export function bindOmnichannelInboxEvents(callbacks: {
       recordingSecondsCount = 0;
       isRecordingAudio = true;
 
-      actionBtn.classList.add('is-recording');
-      actionBtn.title = 'Detener y enviar nota de voz';
+      composerFormEl.style.display = 'none';
+      document.getElementById('m3-voice-recorder-card')?.remove();
 
-      const recordingIndicator = document.createElement('div');
-      recordingIndicator.id = 'live-recording-indicator';
-      recordingIndicator.className = 'live-voice-recording-bar';
-      recordingIndicator.innerHTML = `
-        <div style="display:flex;align-items:center;gap:0.6rem;color:#ef4444;font-size:0.85rem;font-weight:600;">
-          <span class="recording-pulse-dot"></span>
-          <span>Grabando nota de voz... <strong id="recording-timer-text">0:00</strong></span>
-        </div>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-cancel-recording" style="padding:0.2rem 0.5rem;font-size:0.75rem;">
-          ${svgIcon('close', 12)}
-          <span>Cancelar</span>
+      const recorderCard = document.createElement('div');
+      recorderCard.id = 'm3-voice-recorder-card';
+      recorderCard.className = 'm3-voice-recorder-card';
+      recorderCard.innerHTML = `
+        <button type="button" class="m3-vr-icon-btn is-danger" id="btn-vr-cancel" title="Eliminar y volver">
+          ${svgIcon('trash', 17)}
         </button>
+        <div class="m3-vr-center">
+          <span class="recording-pulse-dot"></span>
+          <strong class="m3-vr-timer" id="recording-timer-text">0:00</strong>
+          <div class="m3-vr-live-wave" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+          </div>
+        </div>
+        <div class="m3-vr-right-actions">
+          <button type="button" class="m3-vr-icon-btn is-stop" id="btn-vr-stop-preview" title="Detener para escuchar antes de enviar">
+            ${svgIcon('square', 15)}
+          </button>
+          <button type="button" class="chat-action-btn" id="btn-vr-send-direct" title="Enviar nota de voz">
+            ${svgIcon('send', 17)}
+          </button>
+        </div>
       `;
-      const composerArea = document.querySelector('.chat-composer-area');
-      composerArea?.prepend(recordingIndicator);
+      composerArea.appendChild(recorderCard);
 
       recordingTimerInterval = window.setInterval(() => {
         recordingSecondsCount++;
@@ -4495,10 +6518,31 @@ export function bindOmnichannelInboxEvents(callbacks: {
         if (timerText) timerText.textContent = `${m}:${s < 10 ? '0' : ''}${s}`;
       }, 1000);
 
-      recordingIndicator.querySelector('#btn-cancel-recording')?.addEventListener('click', (ev) => {
+      recorderCard.querySelector('#btn-vr-cancel')?.addEventListener('click', (ev) => {
         ev.stopPropagation();
         cleanupRecording(true);
         stream.getTracks().forEach((track) => track.stop());
+        if (activeMediaRecorder && activeMediaRecorder.state !== 'inactive') {
+          activeMediaRecorder.onstop = null;
+          activeMediaRecorder.stop();
+        }
+        restoreComposerInitialState();
+      });
+
+      recorderCard.querySelector('#btn-vr-stop-preview')?.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        sendImmediatelyOnStop = false;
+        if (activeMediaRecorder && activeMediaRecorder.state !== 'inactive') {
+          activeMediaRecorder.stop();
+        }
+      });
+
+      recorderCard.querySelector('#btn-vr-send-direct')?.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        sendImmediatelyOnStop = true;
+        if (activeMediaRecorder && activeMediaRecorder.state !== 'inactive') {
+          activeMediaRecorder.stop();
+        }
       });
 
       activeMediaRecorder.ondataavailable = (ev) => {
@@ -4509,28 +6553,127 @@ export function bindOmnichannelInboxEvents(callbacks: {
 
       activeMediaRecorder.onstop = async () => {
         stream.getTracks().forEach((track) => track.stop());
+        const durationSec = recordingSecondsCount;
         cleanupRecording(false);
-        if (recordedAudioChunks.length > 0) {
-          const audioBlob = new Blob(recordedAudioChunks, { type: 'audio/ogg; codecs=opus' });
-          const reader = new FileReader();
-          reader.onload = async () => {
-            const dataUrl = String(reader.result);
-            sub.pendingAttachment = {
-              media_type: 'audio',
-              media_url: dataUrl,
-              media_filename: `nota_voz_${Date.now()}.ogg`,
-              media_mimetype: 'audio/ogg',
-            };
-            rerender();
-          };
-          reader.readAsDataURL(audioBlob);
+        if (recordedAudioChunks.length === 0) {
+          restoreComposerInitialState();
+          return;
         }
+
+        const audioBlob = new Blob(recordedAudioChunks, { type: 'audio/ogg; codecs=opus' });
+        const reader = new FileReader();
+        reader.onload = async () => {
+          const dataUrl = String(reader.result);
+
+          const sendAudioNow = async () => {
+            const conv = sub.conversations.find((c) => c.id === sub.selectedConversationId);
+            if (!conv) return;
+            try {
+              const res = await apiFetch<{ success: boolean; message?: OmnichannelMessage }>(
+                `/api/inbox/conversations/${conv.id}/messages`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    body: '',
+                    sender: 'agent',
+                    media_type: 'audio',
+                    media_url: dataUrl,
+                    media_filename: `nota_voz_${Date.now()}.ogg`,
+                    media_mimetype: 'audio/ogg',
+                  }),
+                }
+              );
+              if (res?.message?.id) sub.lastSentMessageId = res.message.id;
+              restoreComposerInitialState();
+              await refreshInbox();
+            } catch (err: any) {
+              showSystemToast('Error enviando audio', err.message, 'danger');
+            }
+          };
+
+          if (sendImmediatelyOnStop) {
+            await sendAudioNow();
+            return;
+          }
+
+          // Mostrar estado de vista previa para escuchar o eliminar antes de enviar
+          const m = Math.floor(durationSec / 60);
+          const s = durationSec % 60;
+          const durStr = `${m}:${s < 10 ? '0' : ''}${s}`;
+
+          recorderCard.classList.add('is-preview');
+          recorderCard.innerHTML = `
+            <button type="button" class="m3-vr-icon-btn is-danger" id="btn-vr-discard" title="Eliminar audio y volver">
+              ${svgIcon('trash', 17)}
+            </button>
+            <div class="m3-vr-preview-player">
+              <button type="button" class="m3-vr-play-btn" id="btn-vr-play-toggle" title="Escuchar antes de enviar">
+                ${svgIcon('play', 15)}
+              </button>
+              <div class="m3-vr-progress-track">
+                <div class="m3-vr-progress-fill" id="vr-preview-fill" style="width:0%;"></div>
+              </div>
+              <span class="m3-vr-timer" id="vr-preview-time">${durStr}</span>
+              <audio id="vr-preview-audio" src="${dataUrl}" preload="metadata"></audio>
+            </div>
+            <button type="button" class="chat-action-btn" id="btn-vr-send-final" title="Enviar nota de voz">
+              ${svgIcon('send', 17)}
+            </button>
+          `;
+
+          const audioEl = recorderCard.querySelector('#vr-preview-audio') as HTMLAudioElement | null;
+          const playBtn = recorderCard.querySelector('#btn-vr-play-toggle') as HTMLElement | null;
+          const fillEl = recorderCard.querySelector('#vr-preview-fill') as HTMLElement | null;
+          const timeEl = recorderCard.querySelector('#vr-preview-time') as HTMLElement | null;
+
+          playBtn?.addEventListener('click', () => {
+            if (!audioEl) return;
+            if (audioEl.paused) {
+              audioEl.play().catch(() => {});
+              playBtn.innerHTML = svgIcon('pause', 15);
+            } else {
+              audioEl.pause();
+              playBtn.innerHTML = svgIcon('play', 15);
+            }
+          });
+
+          audioEl?.addEventListener('timeupdate', () => {
+            if (!audioEl.duration || !isFinite(audioEl.duration)) return;
+            const pct = Math.min(100, (audioEl.currentTime / audioEl.duration) * 100);
+            if (fillEl) fillEl.style.width = `${pct}%`;
+            if (timeEl) {
+              const cur = Math.floor(audioEl.currentTime);
+              const cm = Math.floor(cur / 60);
+              const cs = cur % 60;
+              timeEl.textContent = `${cm}:${cs < 10 ? '0' : ''}${cs}`;
+            }
+          });
+
+          audioEl?.addEventListener('ended', () => {
+            if (playBtn) playBtn.innerHTML = svgIcon('play', 15);
+            if (fillEl) fillEl.style.width = '0%';
+            if (timeEl) timeEl.textContent = durStr;
+          });
+
+          recorderCard.querySelector('#btn-vr-discard')?.addEventListener('click', () => {
+            audioEl?.pause();
+            recordedAudioChunks = [];
+            restoreComposerInitialState();
+          });
+
+          recorderCard.querySelector('#btn-vr-send-final')?.addEventListener('click', async () => {
+            audioEl?.pause();
+            await sendAudioNow();
+          });
+        };
+        reader.readAsDataURL(audioBlob);
       };
 
       activeMediaRecorder.start();
     } catch {
       isRecordingAudio = false;
-      actionBtn.classList.remove('is-recording');
+      restoreComposerInitialState();
       showSystemToast('Permiso de Micrófono', 'Se requiere acceso al micrófono para grabar notas de voz.', 'info');
     }
   };
@@ -4541,7 +6684,6 @@ export function bindOmnichannelInboxEvents(callbacks: {
       window.clearInterval(recordingTimerInterval);
       recordingTimerInterval = null;
     }
-    document.getElementById('live-recording-indicator')?.remove();
     const actionBtn = document.getElementById('btn-chat-action');
     actionBtn?.classList.remove('is-recording');
     if (cancelled) {
@@ -4668,8 +6810,11 @@ export function bindOmnichannelInboxEvents(callbacks: {
     });
 
     // Petición al endpoint
-    fetch(`/api/link-preview?url=${encodeURIComponent(targetUrl)}`)
-      .then((r) => r.json())
+    const lpToken = localStorage.getItem('nexus_crm_token') || '';
+    fetch(`/api/link-preview?url=${encodeURIComponent(targetUrl)}`, {
+      headers: lpToken ? { Authorization: `Bearer ${lpToken}` } : {},
+    })
+      .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (activePreviewUrl !== targetUrl) return;
         if (data && !data.error) {
@@ -5328,6 +7473,48 @@ export function bindTabConnectionsEvents(callbacks: {
   clearLiveTimers();
 
   if (conn.wa_active_mode === 'qr') {
+    const qrToken = localStorage.getItem('nexus_crm_token');
+    if (qrToken && typeof EventSource !== 'undefined') {
+      const qrEs = new EventSource(`/api/inbox/events?token=${encodeURIComponent(qrToken)}`);
+      activeQrEventSource = qrEs;
+      qrEs.addEventListener('wa.status', (ev: MessageEvent) => {
+        if (!document.getElementById('wa-qr-live-panel')) {
+          clearLiveTimers();
+          return;
+        }
+        try {
+          const st = JSON.parse(ev.data) as {
+            status: 'connected' | 'awaiting_scan' | 'disconnected';
+            qrDataUrl: string | null;
+            phone: string | null;
+            device: string | null;
+          };
+          const prevStatus = sub.connections?.wa_qr_status;
+          if (sub.connections) {
+            sub.connections.wa_qr_status = st.status;
+            sub.connections.wa_qr_session_code = st.qrDataUrl || '';
+            if (st.phone) sub.connections.wa_qr_phone = st.phone;
+            if (st.device) sub.connections.wa_qr_device = st.device;
+          }
+          if (prevStatus !== 'connected' && st.status === 'connected') {
+            showSystemToast(
+              '¡WhatsApp Vinculado en Tiempo Real!',
+              `Su dispositivo ${st.phone || ''} se ha sincronizado exitosamente con el Servidor QR Interno.`,
+              'success'
+            );
+            rerender();
+            return;
+          }
+          const qrImg = document.getElementById('wa-real-qr-img') as HTMLImageElement | null;
+          if (qrImg && st.status === 'awaiting_scan' && st.qrDataUrl?.startsWith('data:image/')) {
+            qrImg.src = st.qrDataUrl;
+          } else if (prevStatus !== st.status) {
+            rerender();
+          }
+        } catch {}
+      });
+    }
+
     activeQrPollTimer = window.setInterval(async () => {
       if (!document.getElementById('wa-qr-live-panel')) {
         clearLiveTimers();
@@ -5366,7 +7553,7 @@ export function bindTabConnectionsEvents(callbacks: {
       } catch {
         // Ignorar errores de red temporales en polling
       }
-    }, 2200);
+    }, 15000);
   }
 
   document.querySelectorAll('.js-select-wa-mode').forEach((card) => {
@@ -5380,10 +7567,10 @@ export function bindTabConnectionsEvents(callbacks: {
         });
         sub.connections = res.connections;
         showSystemToast(
-          mode === 'qr' ? 'Modo Servidor QR Activado' : 'Modo WhatsApp Cloud API Activado',
+          mode === 'qr' ? 'Modo Servidor QR Activado' : 'Modo Octuvia API Activado',
           mode === 'qr'
             ? 'WhatsApp operará mediante código QR interno (compatible con WhatsApp Normal y Business).'
-            : 'WhatsApp operará mediante Cloud API oficial con soporte de Mensajes Masivos y Chatbot.',
+            : 'Se habilitó la integración omnicanal con Octuvia API (https://api.octuvia.com/v1).',
           'info'
         );
         rerender();
@@ -5557,6 +7744,49 @@ export function bindTabConnectionsEvents(callbacks: {
     }
   });
 
+  // Acciones en vivo de Octuvia API (Connect Link, Cuentas, Plantillas)
+  const renderOctuviaResult = (title: string, payload: any) => {
+    const box = document.getElementById('octuvia-api-result-box');
+    if (!box) return;
+    box.style.display = 'block';
+    box.innerHTML = `<strong style="display:block;margin-bottom:0.35rem;">${escapeHtml(title)}</strong><pre style="margin:0;white-space:pre-wrap;word-break:break-word;font-size:0.74rem;opacity:0.9;">${escapeHtml(JSON.stringify(payload, null, 2))}</pre>`;
+  };
+
+  document.getElementById('btn-octuvia-connect-link')?.addEventListener('click', async () => {
+    const apiKey = (document.getElementById('conn-octuvia-api-key') as HTMLInputElement | null)?.value?.trim();
+    const platform = (document.getElementById('conn-octuvia-platform') as HTMLSelectElement | null)?.value || 'whatsapp';
+    try {
+      const res = await apiFetch<any>('/api/octuvia/connect-links', {
+        method: 'POST',
+        body: JSON.stringify({ api_key: apiKey, platform }),
+      });
+      renderOctuviaResult(`Connect Link (${platform})`, res);
+      if (res?.url) window.open(res.url, '_blank', 'noopener,noreferrer');
+    } catch (err: any) {
+      showSystemToast('Octuvia Connect Link', err.message, 'danger');
+    }
+  });
+
+  document.getElementById('btn-octuvia-list-accounts')?.addEventListener('click', async () => {
+    const apiKey = (document.getElementById('conn-octuvia-api-key') as HTMLInputElement | null)?.value?.trim() || '';
+    try {
+      const res = await apiFetch<any>(`/api/octuvia/accounts?api_key=${encodeURIComponent(apiKey)}`);
+      renderOctuviaResult('Cuentas conectadas en Octuvia', res);
+    } catch (err: any) {
+      showSystemToast('Octuvia Cuentas', err.message, 'danger');
+    }
+  });
+
+  document.getElementById('btn-octuvia-list-templates')?.addEventListener('click', async () => {
+    const accountId = (document.getElementById('conn-octuvia-account-id') as HTMLInputElement | null)?.value?.trim() || '';
+    try {
+      const res = await apiFetch<any>(`/api/octuvia/templates?account_id=${encodeURIComponent(accountId)}`);
+      renderOctuviaResult('Plantillas de WhatsApp (Octuvia)', res);
+    } catch (err: any) {
+      showSystemToast('Octuvia Plantillas', err.message, 'danger');
+    }
+  });
+
   document.getElementById('btn-save-all-connections')?.addEventListener('click', async () => {
     const val = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.value?.trim();
     const chk = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.checked;
@@ -5564,10 +7794,12 @@ export function bindTabConnectionsEvents(callbacks: {
     const payload: Partial<ChannelConnections> = {
       wa_qr_phone: val('conn-wa-qr-phone') ?? conn.wa_qr_phone,
       wa_qr_device: val('conn-wa-qr-device') ?? conn.wa_qr_device,
-      wa_phone_number_id: val('conn-wa-phone-id') ?? conn.wa_phone_number_id,
-      wa_business_account_id: val('conn-wa-waba-id') ?? conn.wa_business_account_id,
-      wa_verify_token: val('conn-wa-verify-token') ?? conn.wa_verify_token,
-      wa_access_token: val('conn-wa-access-token') ?? conn.wa_access_token,
+      octuvia_api_key: val('conn-octuvia-api-key') ?? conn.octuvia_api_key,
+      octuvia_account_id: val('conn-octuvia-account-id') ?? conn.octuvia_account_id,
+      octuvia_webhook_secret: val('conn-octuvia-webhook-secret') ?? conn.octuvia_webhook_secret,
+      octuvia_platform:
+        (document.getElementById('conn-octuvia-platform') as HTMLSelectElement | null)?.value ??
+        conn.octuvia_platform,
       wa_mass_messaging_enabled: chk('conn-wa-mass-enabled') ?? conn.wa_mass_messaging_enabled,
       wa_chatbot_enabled: chk('conn-wa-chatbot-enabled') ?? conn.wa_chatbot_enabled,
       wa_chatbot_prompt:
@@ -5588,6 +7820,12 @@ export function bindTabConnectionsEvents(callbacks: {
       tt_client_key: val('conn-tt-key') ?? conn.tt_client_key,
       tt_access_token: val('conn-tt-token') ?? conn.tt_access_token,
       tt_sync_leads: chk('conn-tt-leads') ?? conn.tt_sync_leads,
+
+      r2_account_id: val('conn-r2-account-id') ?? conn.r2_account_id ?? '',
+      r2_bucket_name: val('conn-r2-bucket') ?? conn.r2_bucket_name ?? '',
+      r2_access_key_id: val('conn-r2-access-key') ?? conn.r2_access_key_id ?? '',
+      r2_secret_access_key: val('conn-r2-secret-key') ?? conn.r2_secret_access_key ?? '',
+      r2_public_url: val('conn-r2-public-url') ?? conn.r2_public_url ?? '',
     };
 
     try {
@@ -5597,13 +7835,41 @@ export function bindTabConnectionsEvents(callbacks: {
       });
       sub.connections = res.connections;
       showSystemToast(
-        'Conexiones Omnicanal Guardadas',
-        'Los parámetros de WhatsApp (QR / API), Facebook, Instagram y TikTok se han actualizado.',
+        'Conexiones Guardadas',
+        'Los parámetros de canales y almacenamiento Cloudflare R2 se han actualizado.',
         'success'
       );
       rerender();
     } catch (err) {
       showSystemToast('Error guardando conexiones', (err as Error).message, 'danger');
+    }
+  });
+
+  // Probar conexión a Cloudflare R2
+  document.getElementById('btn-test-r2-conn')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btn-test-r2-conn') as HTMLButtonElement | null;
+    if (btn) btn.disabled = true;
+    const val = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.value.trim() || '';
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string }>('/api/storage/r2/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          r2_account_id: val('conn-r2-account-id'),
+          r2_bucket_name: val('conn-r2-bucket'),
+          r2_access_key_id: val('conn-r2-access-key'),
+          r2_secret_access_key: val('conn-r2-secret-key'),
+          r2_public_url: val('conn-r2-public-url'),
+        }),
+      });
+      showSystemToast(
+        res.ok ? 'Cloudflare R2 Conectado' : 'Error de Conexión R2',
+        res.message,
+        res.ok ? 'success' : 'warning'
+      );
+    } catch (err) {
+      showSystemToast('Error probando Cloudflare R2', (err as Error).message, 'danger');
+    } finally {
+      if (btn) btn.disabled = false;
     }
   });
 }

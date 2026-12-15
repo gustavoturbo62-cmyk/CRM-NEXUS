@@ -7,8 +7,11 @@ import net from 'net';
 import { execSync } from 'child_process';
 import dotenv from 'dotenv';
 import { initializeSchema } from './schema';
+import { db } from './db';
 import { router } from './routes';
-import { initWhatsAppQrEngineOnBoot } from './whatsapp-qr-service';
+import { initWhatsAppQrEngineOnBoot, getWhatsAppQrRuntimeState } from './whatsapp-qr-service';
+import { getRealtimeClientCount } from './realtime';
+import { startMasterPanelAgent } from './master-agent';
 
 dotenv.config();
 
@@ -24,11 +27,43 @@ process.on('unhandledRejection', (reason: any) => {
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
 
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
 app.use(cors());
-app.use(compression());
+app.use(
+  compression({
+    filter: (req, res) => {
+      if (req.path === '/api/inbox/events') return false;
+      return compression.filter(req, res);
+    },
+  })
+);
 // Allow uploading base64 media (favicon, PWA logo, profile avatars, quick reply audio/video/docs/photos) up to 40MB
 app.use(express.json({ limit: '40mb' }));
 app.use(express.urlencoded({ extended: true, limit: '40mb' }));
+
+// Health check para monitoreo y supervisores
+app.get('/health', async (_req, res) => {
+  try {
+    await db.query('SELECT 1');
+    const wa = getWhatsAppQrRuntimeState();
+    res.json({
+      status: 'ok',
+      db: db.getEngineMode(),
+      whatsapp: wa.status,
+      sseClients: getRealtimeClientCount(),
+      uptimeSec: Math.round(process.uptime()),
+    });
+  } catch (err) {
+    res.status(503).json({ status: 'error', error: (err as Error).message });
+  }
+});
 
 // Mount API & Dynamic Manifest Routes
 app.use(router);
@@ -39,6 +74,13 @@ if (!fs.existsSync(mediaDir)) {
   fs.mkdirSync(mediaDir, { recursive: true });
 }
 app.use('/media', express.static(mediaDir));
+
+// Serve local fallback uploads when Cloudflare R2 is not configured
+const uploadsDir = path.join(process.cwd(), 'data', 'uploads');
+if (!fs.existsSync(uploadsDir)) {
+  fs.mkdirSync(uploadsDir, { recursive: true });
+}
+app.use('/uploads', express.static(uploadsDir, { maxAge: '30d' }));
 
 // Serve static compiled frontend & Service Worker
 const publicDir = path.join(__dirname, '..', 'public');
@@ -105,6 +147,8 @@ async function startServer() {
       initWhatsAppQrEngineOnBoot().catch((err) => {
         console.error('[WA-QR] Aviso en inicio de motor WhatsApp:', err);
       });
+      // Conectar agente en tiempo real con el Panel Maestro (app.midominio.com) si está configurado
+      startMasterPanelAgent();
     });
 
     server.on('error', (err: any) => {

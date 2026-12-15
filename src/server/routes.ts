@@ -1,7 +1,11 @@
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
+import dns from 'dns/promises';
+import net from 'net';
+import os from 'os';
 import { db } from './db';
-import { requireAuth, signToken, AuthenticatedRequest } from './auth';
+import { requireAuth, signToken, authenticateToken, AuthenticatedRequest } from './auth';
+import { registerSseClient, emitRealtimeEvent, getRealtimeClientCount } from './realtime';
 import {
   getWhatsAppQrRuntimeState,
   generateNewWhatsAppQrSession,
@@ -20,8 +24,82 @@ import {
   syncInstagramConversations,
   sendInstagramMessage,
 } from './instagram-service';
+import {
+  uploadMediaDataUrl,
+  getR2Object,
+  testR2Connection,
+  getStorageUsageSummary,
+  deleteStorageFileById,
+  cleanupStorageFiles,
+  getEffectiveR2Config,
+  isR2Configured,
+} from './storage-service';
+import {
+  getMasterAgentConfig,
+  getMasterAgentStatus,
+  getCurrentAppVersion,
+  decodePairingKey,
+  collectInstanceTelemetry,
+  applyMasterDirectives,
+  pushHeartbeatToMaster,
+  startMasterPanelAgent,
+} from './master-agent';
+import {
+  checkGitHubUpdates,
+  applySafeGitHubUpdate,
+  compareSemver as compareGitHubSemver,
+} from './github-updater';
+import { crmRouter } from './crm-routes';
 
 export const router = Router();
+
+// Bloqueo en backend cuando el plan no está renovado (vencido o suspendido)
+router.use(async (req: Request, res: Response, next) => {
+  const p = req.path || '';
+  const isProtectedModuleApi =
+    p.startsWith('/api/inbox/') ||
+    p === '/api/settings' ||
+    p.startsWith('/api/connections') ||
+    p.startsWith('/api/users') ||
+    p.startsWith('/api/roles');
+
+  if (!isProtectedModuleApi || p === '/api/inbox/events') {
+    next();
+    return;
+  }
+
+  try {
+    const sRes = await db.query(
+      'SELECT plan_status, plan_renewal_date FROM system_settings WHERE id = 1'
+    );
+    const row = sRes.rows[0];
+    if (!row) {
+      next();
+      return;
+    }
+    const status = String(row.plan_status || 'active').toLowerCase();
+    let expired = status === 'suspended';
+    if (!expired && row.plan_renewal_date) {
+      const parsed = new Date(`${row.plan_renewal_date}T23:59:59`);
+      if (!Number.isNaN(parsed.getTime()) && parsed.getTime() < Date.now()) {
+        expired = true;
+      }
+    }
+    if (!expired) {
+      next();
+      return;
+    }
+
+    res.status(402).json({
+      error:
+        'Tu plan no ha sido renovado. Comunícate por WhatsApp (998 289 752) o renueva desde Modo Dios para reactivar el sistema.',
+      code: 'PLAN_EXPIRED',
+    });
+  } catch {
+    next();
+  }
+});
+router.use(crmRouter);
 
 async function getRoleWithPermissions(roleId: number) {
   const roleRes = await db.query('SELECT * FROM roles WHERE id = $1', [roleId]);
@@ -119,15 +197,39 @@ router.get('/api/app-version', async (_req: Request, res: Response) => {
   });
 });
 
+// Rate limiting en memoria para /api/auth/login (máx 15 intentos por IP cada 5 minutos)
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function checkLoginRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    loginAttempts.set(ip, { count: 1, resetAt: now + 5 * 60 * 1000 });
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  entry.count++;
+  if (entry.count > 15) {
+    return { allowed: false, retryAfterSec: Math.ceil((entry.resetAt - now) / 1000) };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
 // Authentication: Login
 router.post('/api/auth/login', async (req: Request, res: Response) => {
   try {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const rl = checkLoginRateLimit(clientIp);
+    if (!rl.allowed) {
+      res.status(429).json({
+        error: `Demasiados intentos de inicio de sesión. Intente nuevamente en ${rl.retryAfterSec} segundos.`,
+      });
+      return;
+    }
+
     const { email, password } = req.body;
-    const allUsers = await db.query('SELECT email, status FROM users');
-    console.log('[AUTH DEBUG] Users in DB:', allUsers.rows);
     if (!email || !password) {
       res.status(400).json({ error: 'Ingrese su correo electrónico y contraseña.' });
-    
+      return;
     }
 
     const userRes = await db.query(
@@ -137,20 +239,22 @@ router.post('/api/auth/login', async (req: Request, res: Response) => {
 
     if (userRes.rowCount === 0) {
       res.status(401).json({ error: 'Credenciales inválidas. Verifique su correo o contraseña.' });
-    
+      return;
     }
 
     const user = userRes.rows[0];
     if (user.status !== 'active') {
       res.status(403).json({ error: 'Su cuenta de usuario se encuentra desactivada.' });
-    
+      return;
     }
 
     const validPassword = await bcrypt.compare(String(password), user.password_hash);
     if (!validPassword) {
       res.status(401).json({ error: 'Credenciales inválidas. Verifique su correo o contraseña.' });
-    
+      return;
     }
+
+    loginAttempts.delete(clientIp);
 
     await db.query('UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = $1', [user.id]);
 
@@ -223,13 +327,22 @@ router.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res: R
 router.put('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { full_name, avatar_url } = req.body;
+    let storedAvatarUrl: string | null = avatar_url || null;
+    if (storedAvatarUrl && storedAvatarUrl.startsWith('data:')) {
+      const uploaded = await uploadMediaDataUrl({
+        dataUrl: storedAvatarUrl,
+        filename: `avatar-user-${req.user!.userId}`,
+        folder: 'avatars',
+      });
+      storedAvatarUrl = uploaded.url;
+    }
     const updated = await db.query(
       `UPDATE users
        SET full_name = COALESCE($1, full_name),
            avatar_url = COALESCE($2, avatar_url)
        WHERE id = $3
        RETURNING id, full_name, email, phone, job_title, department, role_id, avatar_url, status, monthly_quota`,
-      [full_name || null, avatar_url || null, req.user!.userId]
+      [full_name || null, storedAvatarUrl, req.user!.userId]
     );
     res.json({ user: updated.rows[0] });
   } catch (err) {
@@ -241,6 +354,24 @@ router.put('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, r
 router.put('/api/settings', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const b = req.body;
+    let storedFavicon = b.favicon_url ?? null;
+    if (typeof storedFavicon === 'string' && storedFavicon.startsWith('data:')) {
+      const uploaded = await uploadMediaDataUrl({
+        dataUrl: storedFavicon,
+        filename: 'favicon',
+        folder: 'branding',
+      });
+      storedFavicon = uploaded.url;
+    }
+    let storedPwaLogo = b.pwa_logo_url ?? null;
+    if (typeof storedPwaLogo === 'string' && storedPwaLogo.startsWith('data:')) {
+      const uploaded = await uploadMediaDataUrl({
+        dataUrl: storedPwaLogo,
+        filename: 'pwa-logo',
+        folder: 'branding',
+      });
+      storedPwaLogo = uploaded.url;
+    }
     const updated = await db.query(
       `UPDATE system_settings SET
         commercial_name = COALESCE($1, commercial_name),
@@ -274,6 +405,10 @@ router.put('/api/settings', requireAuth, async (req: AuthenticatedRequest, res: 
         table_card_collapse_threshold = COALESCE($27, table_card_collapse_threshold),
         favicon_url = COALESCE($28, favicon_url),
         pwa_logo_url = COALESCE($29, pwa_logo_url),
+        chat_theme = COALESCE($32, chat_theme),
+        datepicker_style = COALESCE($33, datepicker_style),
+        select_style = COALESCE($34, select_style),
+        number_input_style = COALESCE($35, number_input_style),
         updated_at = CURRENT_TIMESTAMP
       WHERE id = 1
       RETURNING *`,
@@ -305,10 +440,14 @@ router.put('/api/settings', requireAuth, async (req: AuthenticatedRequest, res: 
         b.table_model ?? null,
         typeof b.table_responsive_cards === 'boolean' ? b.table_responsive_cards : null,
         b.table_card_collapse_threshold !== undefined ? Number(b.table_card_collapse_threshold) : null,
-        b.favicon_url ?? null,
-        b.pwa_logo_url ?? null,
+        storedFavicon,
+        storedPwaLogo,
         b.toast_position_mobile ?? null,
         b.toast_position_tablet ?? null,
+        b.chat_theme ?? null,
+        b.datepicker_style ?? null,
+        b.select_style ?? null,
+        b.number_input_style ?? null,
       ]
     );
 
@@ -410,6 +549,15 @@ router.put('/api/connections', requireAuth, async (req: AuthenticatedRequest, re
         tt_client_key = COALESCE($26, tt_client_key),
         tt_access_token = COALESCE($27, tt_access_token),
         tt_sync_leads = COALESCE($28, tt_sync_leads),
+        octuvia_api_key = COALESCE($29, octuvia_api_key),
+        octuvia_account_id = COALESCE($30, octuvia_account_id),
+        octuvia_webhook_secret = COALESCE($31, octuvia_webhook_secret),
+        octuvia_platform = COALESCE($32, octuvia_platform),
+        r2_account_id = COALESCE($33, r2_account_id),
+        r2_access_key_id = COALESCE($34, r2_access_key_id),
+        r2_secret_access_key = COALESCE($35, r2_secret_access_key),
+        r2_bucket_name = COALESCE($36, r2_bucket_name),
+        r2_public_url = COALESCE($37, r2_public_url),
         updated_at = CURRENT_TIMESTAMP
       WHERE id = 1
       RETURNING *`,
@@ -442,11 +590,205 @@ router.put('/api/connections', requireAuth, async (req: AuthenticatedRequest, re
         b.tt_client_key ?? null,
         b.tt_access_token ?? null,
         typeof b.tt_sync_leads === 'boolean' ? b.tt_sync_leads : null,
+        b.octuvia_api_key ?? null,
+        b.octuvia_account_id ?? null,
+        b.octuvia_webhook_secret ?? null,
+        b.octuvia_platform ?? null,
+        b.r2_account_id ?? null,
+        b.r2_access_key_id ?? null,
+        b.r2_secret_access_key ?? null,
+        b.r2_bucket_name ?? null,
+        b.r2_public_url ?? null,
       ]
     );
     res.json({ connections: updated.rows[0] });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// ============================================================================
+// ALMACENAMIENTO CLOUDFLARE R2 (S3-COMPATIBLE) — TEST Y STREAMING PRIVADO
+// ============================================================================
+router.post('/api/storage/r2/test', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const b = req.body || {};
+    const result = await testR2Connection({
+      accountId: b.r2_account_id,
+      accessKeyId: b.r2_access_key_id,
+      secretAccessKey: b.r2_secret_access_key,
+      bucketName: b.r2_bucket_name,
+      publicUrl: b.r2_public_url,
+    });
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err: any) {
+    res.status(500).json({ ok: false, message: err.message || 'Error probando conexión R2' });
+  }
+});
+
+router.get('/api/media/r2/*', async (req: Request, res: Response) => {
+  try {
+    const key = decodeURIComponent(String((req.params as any)[0] || '').trim());
+    if (!key) {
+      res.status(400).json({ error: 'Archivo no especificado' });
+      return;
+    }
+    const range = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+    const obj = await getR2Object(key, range);
+    if (obj.ContentType) res.setHeader('Content-Type', obj.ContentType);
+    if (obj.ContentLength !== undefined) res.setHeader('Content-Length', String(obj.ContentLength));
+    if (obj.ContentRange) res.setHeader('Content-Range', obj.ContentRange);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    if (range && obj.ContentRange) {
+      res.status(206);
+    }
+    const bodyStream = obj.Body as any;
+    if (bodyStream && typeof bodyStream.pipe === 'function') {
+      bodyStream.pipe(res);
+    } else if (bodyStream && typeof bodyStream.transformToByteArray === 'function') {
+      const bytes = await bodyStream.transformToByteArray();
+      res.end(Buffer.from(bytes));
+    } else {
+      res.status(404).end();
+    }
+  } catch (err: any) {
+    const status = err?.$metadata?.httpStatusCode === 404 ? 404 : 500;
+    res.status(status).json({ error: err?.message || 'No se pudo obtener el archivo de R2' });
+  }
+});
+
+// ============================================================================
+// INTEGRACIÓN OCTUVIA API (https://api.octuvia.com/v1)
+// ============================================================================
+router.get('/api/octuvia/accounts', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const connRes = await db.query('SELECT octuvia_api_key, wa_access_token FROM channel_connections WHERE id = 1');
+    const row = connRes.rows[0] || {};
+    const apiKey = String(req.query.api_key || row.octuvia_api_key || row.wa_access_token || '').trim();
+    if (!apiKey) return res.status(400).json({ error: 'Ingrese su API Key de Octuvia primero.' });
+    const platform = req.query.platform ? `?platform=${encodeURIComponent(String(req.query.platform))}` : '';
+    const r = await fetch(`https://api.octuvia.com/v1/accounts${platform}`, {
+      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return res.status(r.status).json({ error: data?.message || data?.error || `Octuvia HTTP ${r.status}` });
+    res.json(data);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Error consultando cuentas en Octuvia' });
+  }
+});
+
+router.post('/api/octuvia/connect-links', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const connRes = await db.query('SELECT octuvia_api_key, wa_access_token FROM channel_connections WHERE id = 1');
+    const row = connRes.rows[0] || {};
+    const apiKey = String(req.body?.api_key || row.octuvia_api_key || row.wa_access_token || '').trim();
+    if (!apiKey) return res.status(400).json({ error: 'Ingrese su API Key de Octuvia primero.' });
+    const platform = String(req.body?.platform || 'whatsapp');
+    const r = await fetch('https://api.octuvia.com/v1/connect-links', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ platform }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return res.status(r.status).json({ error: data?.message || data?.error || `Octuvia HTTP ${r.status}` });
+    res.json(data);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Error creando Connect Link en Octuvia' });
+  }
+});
+
+router.get('/api/octuvia/templates', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const connRes = await db.query('SELECT octuvia_api_key, octuvia_account_id, wa_access_token FROM channel_connections WHERE id = 1');
+    const row = connRes.rows[0] || {};
+    const apiKey = String(row.octuvia_api_key || row.wa_access_token || '').trim();
+    const accountId = String(req.query.account_id || row.octuvia_account_id || '').trim();
+    if (!apiKey || !accountId) {
+      return res.status(400).json({ error: 'Configure la API Key y el Account ID de Octuvia primero.' });
+    }
+    const r = await fetch(`https://api.octuvia.com/v1/accounts/${encodeURIComponent(accountId)}/templates`, {
+      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return res.status(r.status).json({ error: data?.message || data?.error || `Octuvia HTTP ${r.status}` });
+    res.json(data);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Error consultando plantillas en Octuvia' });
+  }
+});
+
+router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const eventType = String(body.event || body.type || 'unknown');
+    const data = body.data || body.message || body;
+
+    // Extraer texto o respuesta de botón/lista interactiva de Octuvia
+    const incomingText = String(
+      data?.interactive?.button_reply?.title ||
+        data?.interactive?.button_reply?.id ||
+        data?.interactive?.list_reply?.title ||
+        data?.interactive?.list_reply?.id ||
+        data?.button?.text ||
+        data?.text?.body ||
+        data?.text ||
+        data?.body ||
+        ''
+    ).trim();
+
+    const senderHandle = String(data?.from || data?.contact?.phone || data?.sender_id || '').trim();
+    const senderName = String(data?.contact?.name || data?.sender_name || senderHandle || 'Cliente Octuvia').trim();
+    const rawPlatform = String(data?.platform || body?.platform || 'whatsapp').toLowerCase();
+    const channel = ['whatsapp', 'facebook', 'instagram', 'tiktok'].includes(rawPlatform)
+      ? rawPlatform
+      : 'whatsapp';
+
+    if (senderHandle && incomingText) {
+      let convId: number;
+      const existing = await db.query<{ id: number }>(
+        `SELECT id FROM omnichannel_conversations WHERE channel = $1 AND contact_handle = $2 LIMIT 1`,
+        [channel, senderHandle]
+      );
+      const nowTime = new Date().toTimeString().slice(0, 5);
+      if (existing.rowCount > 0) {
+        convId = existing.rows[0].id;
+        await db.query(
+          `UPDATE omnichannel_conversations
+           SET last_message_text = $1, last_message_time = $2, unread_count = unread_count + 1, updated_at = CURRENT_TIMESTAMP
+           WHERE id = $3`,
+          [incomingText.slice(0, 140), nowTime, convId]
+        );
+      } else {
+        const insConv = await db.query<{ id: number }>(
+          `INSERT INTO omnichannel_conversations (channel, contact_name, contact_handle, unread_count, last_message_text, last_message_time)
+           VALUES ($1, $2, $3, 1, $4, $5) RETURNING id`,
+          [channel, senderName, senderHandle, incomingText.slice(0, 140), nowTime]
+        );
+        convId = insConv.rows[0].id;
+      }
+
+      const insMsg = await db.query(
+        `INSERT INTO omnichannel_messages (conversation_id, sender_type, sender_name, body, delivery_via, time_label, delivery_status)
+         VALUES ($1, 'contact', $2, $3, 'wa-api', $4, 'read') RETURNING *`,
+        [convId, senderName, incomingText, nowTime]
+      );
+      emitRealtimeEvent('message.new', { conversationId: convId, message: insMsg.rows[0] });
+
+      import('./bot-engine')
+        .then(({ handleIncomingMessageForBot }) => handleIncomingMessageForBot(convId, incomingText))
+        .catch(() => {});
+    }
+
+    emitRealtimeEvent('inbox.refresh', { source: 'octuvia', event: eventType });
+    res.status(200).json({ received: true, event: eventType });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -625,6 +967,7 @@ router.post('/api/connections/whatsapp-qr/action', requireAuth, async (req: Auth
       ]
     );
 
+    emitRealtimeEvent('wa.status', runtime);
     const row = updated.rows[0] || {};
     res.json({
       connections: {
@@ -696,7 +1039,7 @@ router.get('/api/inbox/sync-status', requireAuth, (_req: AuthenticatedRequest, r
       processedMessages: wa.processedMessages || 0,
       elapsedMs: Date.now() - activeNetworkSync.startedAt,
     });
-  
+    return;
   }
 
   if (wa.active) {
@@ -737,19 +1080,112 @@ router.get('/api/inbox/sync-status', requireAuth, (_req: AuthenticatedRequest, r
 
 });
 
+// Stream SSE en tiempo real para la Bandeja Omnicanal y Conexiones
+router.get('/api/inbox/events', async (req: Request, res: Response) => {
+  const headerAuth = req.headers.authorization;
+  const tokenFromHeader = headerAuth && headerAuth.startsWith('Bearer ') ? headerAuth.slice(7) : '';
+  const tokenFromQuery = typeof req.query.token === 'string' ? req.query.token : '';
+  const token = tokenFromHeader || tokenFromQuery;
+
+  if (!token) {
+    res.status(401).json({ error: 'Token requerido para eventos en tiempo real.' });
+    return;
+  }
+
+  const user = await authenticateToken(token);
+  if (!user) {
+    res.status(401).json({ error: 'Token inválido o expirado.' });
+    return;
+  }
+
+  registerSseClient(user.userId, req, res);
+});
+
+// Sincronización incremental tras reconexión SSE
+router.get('/api/inbox/changes', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const sinceMessageId = Number(req.query.since_message_id || 0);
+    const activeConvId = req.query.active_conv_id ? Number(req.query.active_conv_id) : null;
+
+    const [convRes, msgRes] = await Promise.all([
+      db.query('SELECT * FROM omnichannel_conversations ORDER BY updated_at DESC, id ASC'),
+      activeConvId
+        ? db.query(
+            'SELECT * FROM omnichannel_messages WHERE conversation_id = $1 AND id > $2 ORDER BY id ASC',
+            [activeConvId, sinceMessageId]
+          )
+        : db.query(
+            'SELECT * FROM omnichannel_messages WHERE id > $1 ORDER BY id ASC LIMIT 200',
+            [sinceMessageId]
+          ),
+    ]);
+
+    res.json({
+      conversations: convRes.rows.map((c) => ({
+        ...c,
+        estimated_value: Number(c.estimated_value),
+        tags_json:
+          typeof c.tags_json === 'string'
+            ? c.tags_json
+            : JSON.stringify(Array.isArray(c.tags_json) ? c.tags_json : []),
+      })),
+      newMessages: msgRes.rows,
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+function isPrivateOrLoopbackIp(ip: string): boolean {
+  const clean = ip.replace(/^::ffff:/, '');
+  if (clean === '::1' || clean === '0.0.0.0') return true;
+  if (net.isIPv4(clean)) {
+    const parts = clean.split('.').map(Number);
+    if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+  }
+  if (net.isIPv6(clean)) {
+    const lower = clean.toLowerCase();
+    if (lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80')) return true;
+  }
+  return false;
+}
+
+async function isSafePublicUrl(rawUrl: string): Promise<boolean> {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return false;
+    if (net.isIP(host)) return !isPrivateOrLoopbackIp(host);
+    const resolved = await dns.lookup(host, { all: true });
+    if (!resolved || resolved.length === 0) return false;
+    return resolved.every((entry) => !isPrivateOrLoopbackIp(entry.address));
+  } catch {
+    return false;
+  }
+}
+
 // Link Preview estilo WhatsApp / Telegram para enlaces en chats (Open Graph)
 const linkPreviewCache = new Map<string, { data: any; ts: number }>();
-router.get('/api/link-preview', async (req: Request, res: Response) => {
+router.get('/api/link-preview', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const targetUrl = String(req.query.url || '').trim();
   if (!targetUrl || (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://'))) {
     res.status(400).json({ error: 'URL requerida con protocolo http o https' });
-  
+    return;
+  }
+
+  if (!(await isSafePublicUrl(targetUrl))) {
+    res.status(400).json({ error: 'URL no permitida.' });
+    return;
   }
 
   const cached = linkPreviewCache.get(targetUrl);
   if (cached && Date.now() - cached.ts < 60 * 60 * 1000) {
     res.json(cached.data);
-  
+    return;
   }
 
   let domain = '';
@@ -1127,6 +1563,7 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
       media_url = '',
       media_filename = '',
       media_mimetype = '',
+      media_original_size = 0,
       reply_to_id = null,
       reply_to_sender = '',
       reply_to_body = '',
@@ -1140,13 +1577,13 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
 
     if (!cleanBody && !hasMedia) {
       res.status(400).json({ error: 'El mensaje o archivo adjunto no puede estar vacío.' });
-    
+      return;
     }
 
     const convRes = await db.query('SELECT * FROM omnichannel_conversations WHERE id = $1', [convId]);
     if (convRes.rowCount === 0) {
       res.status(404).json({ error: 'Conversación no encontrada.' });
-    
+      return;
     }
 
     const conv = convRes.rows[0];
@@ -1240,6 +1677,23 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
       }
     }
 
+    // Offload base64 media to Cloudflare R2 (or local /uploads fallback) before persisting in PostgreSQL
+    let storedMediaUrl = media_url || '';
+    let storedMediaFilename = media_filename || '';
+    let storedMediaMimetype = media_mimetype || '';
+    if (hasMedia && storedMediaUrl.startsWith('data:')) {
+      const uploaded = await uploadMediaDataUrl({
+        dataUrl: storedMediaUrl,
+        filename: storedMediaFilename || `${media_type || 'file'}`,
+        mimeType: storedMediaMimetype,
+        folder: 'messages',
+        originalSizeBytes: Number(media_original_size || 0) || undefined,
+      });
+      storedMediaUrl = uploaded.url;
+      storedMediaFilename = storedMediaFilename || uploaded.filename;
+      storedMediaMimetype = storedMediaMimetype || uploaded.mimeType;
+    }
+
     const insertedMsg = await db.query(
       `INSERT INTO omnichannel_messages
        (conversation_id, sender_type, sender_name, body, delivery_via, time_label, media_type, media_url, media_filename, media_mimetype, delivery_status, reply_to_id, reply_to_sender, reply_to_body, reply_to_media_url, reply_to_media_type, wa_message_id)
@@ -1252,9 +1706,9 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
         deliveryVia,
         timeLabel,
         media_type || 'none',
-        media_url || '',
-        media_filename || '',
-        media_mimetype || '',
+        storedMediaUrl,
+        storedMediaFilename,
+        storedMediaMimetype,
         initialDeliveryStatus,
         reply_to_id ? Number(reply_to_id) : null,
         reply_to_sender || '',
@@ -1265,15 +1719,32 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
       ]
     );
 
-    await db.query(
+    const updatedConvRes = await db.query(
       `UPDATE omnichannel_conversations
        SET last_message_text = $1,
            last_message_time = $2,
            unread_count = 0,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = $3`,
+       WHERE id = $3
+       RETURNING *`,
       [finalBody, timeLabel, convId]
     );
+
+    const updatedConv = updatedConvRes.rows[0];
+    emitRealtimeEvent('message.new', {
+      conversationId: convId,
+      message: insertedMsg.rows[0],
+      conversation: updatedConv
+        ? {
+            ...updatedConv,
+            estimated_value: Number(updatedConv.estimated_value),
+            tags_json:
+              typeof updatedConv.tags_json === 'string'
+                ? updatedConv.tags_json
+                : JSON.stringify(Array.isArray(updatedConv.tags_json) ? updatedConv.tags_json : []),
+          }
+        : null,
+    });
 
     res.status(201).json({ message: insertedMsg.rows[0] });
   } catch (err) {
@@ -1407,13 +1878,13 @@ router.put('/api/inbox/messages/:id', requireAuth, async (req: AuthenticatedRequ
     const cleanBody = String(body || '').trim();
     if (!cleanBody) {
       res.status(400).json({ error: 'El contenido del mensaje no puede estar vacío.' });
-    
+      return;
     }
 
     const checkRes = await db.query('SELECT * FROM omnichannel_messages WHERE id = $1', [id]);
     if (checkRes.rowCount === 0) {
       res.status(404).json({ error: 'Mensaje no encontrado.' });
-    
+      return;
     }
     const orig = checkRes.rows[0];
 
@@ -1435,6 +1906,10 @@ router.put('/api/inbox/messages/:id', requireAuth, async (req: AuthenticatedRequ
       [cleanBody, orig.conversation_id]
     );
 
+    emitRealtimeEvent('message.edited', {
+      conversationId: orig.conversation_id,
+      message: updated.rows[0],
+    });
     res.json({ success: true, message: updated.rows[0] });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Error al editar mensaje' });
@@ -1450,7 +1925,7 @@ router.delete('/api/inbox/messages/:id', requireAuth, async (req: AuthenticatedR
     const checkRes = await db.query('SELECT * FROM omnichannel_messages WHERE id = $1', [id]);
     if (checkRes.rowCount === 0) {
       res.status(404).json({ error: 'Mensaje no encontrado.' });
-    
+      return;
     }
     const orig = checkRes.rows[0];
 
@@ -1487,9 +1962,135 @@ router.delete('/api/inbox/messages/:id', requireAuth, async (req: AuthenticatedR
       );
     }
 
+    emitRealtimeEvent('message.deleted', {
+      conversationId: orig.conversation_id,
+      messageId: id,
+      permanent: Boolean(permanent),
+      lastMessageText: lastMsgRes.rows[0]?.body,
+      lastMessageTime: lastMsgRes.rows[0]?.time_label,
+    });
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Error al eliminar mensaje' });
+  }
+});
+
+// Actualizar perfil del contacto (nombre, teléfono/handle y foto/avatar)
+const handleUpdateConversationProfile = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) return res.status(400).json({ error: 'ID inválido' });
+    const { contact_name, contact_handle, avatar_url } = req.body || {};
+    const cleanName = typeof contact_name === 'string' ? contact_name.trim() : '';
+    if (!cleanName) return res.status(400).json({ error: 'El nombre del contacto es obligatorio' });
+
+    const existingRes = await db.query('SELECT * FROM omnichannel_conversations WHERE id = $1', [id]);
+    if (existingRes.rowCount === 0) return res.status(404).json({ error: 'Conversación no encontrada' });
+    const prev = existingRes.rows[0];
+
+    const nextHandle =
+      typeof contact_handle === 'string' && contact_handle.trim()
+        ? contact_handle.trim()
+        : prev.contact_handle;
+    let nextAvatar =
+      typeof avatar_url === 'string' ? avatar_url.trim() : prev.avatar_url || '';
+    if (nextAvatar && nextAvatar.startsWith('data:')) {
+      const uploaded = await uploadMediaDataUrl({
+        dataUrl: nextAvatar,
+        filename: `contact-${id}`,
+        folder: 'avatars',
+      });
+      nextAvatar = uploaded.url;
+    }
+
+    const updRes = await db.query(
+      `UPDATE omnichannel_conversations
+       SET contact_name = $1,
+           contact_handle = $2,
+           avatar_url = $3,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $4
+       RETURNING *`,
+      [cleanName, nextHandle, nextAvatar, id]
+    );
+    const updated = updRes.rows[0];
+    emitRealtimeEvent('conversation.update', { conversation: updated });
+    res.json({ conversation: updated });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Error al actualizar contacto' });
+  }
+};
+router.put('/api/inbox/conversations/:id/profile', requireAuth, handleUpdateConversationProfile);
+router.post('/api/inbox/conversations/:id/profile', requireAuth, handleUpdateConversationProfile);
+
+// Reaccionar a un mensaje (toggle por usuario y emoji)
+router.post('/api/inbox/messages/:id/react', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) return res.status(400).json({ error: 'ID inválido' });
+    const emoji = String(req.body?.emoji || '').trim();
+    if (!emoji) return res.status(400).json({ error: 'Reacción requerida' });
+
+    const msgRes = await db.query('SELECT * FROM omnichannel_messages WHERE id = $1', [id]);
+    if (msgRes.rowCount === 0) return res.status(404).json({ error: 'Mensaje no encontrado' });
+    const msg = msgRes.rows[0];
+
+    let current: Array<{ emoji: string; user_id?: number; user_name?: string }> = [];
+    try {
+      if (Array.isArray(msg.reactions_json)) current = msg.reactions_json;
+      else if (typeof msg.reactions_json === 'string') current = JSON.parse(msg.reactions_json || '[]');
+    } catch {
+      current = [];
+    }
+
+    const userId = req.user?.userId || 0;
+    const userName = req.user?.email || 'Agente';
+    const existingIdx = current.findIndex(
+      (r) => r.emoji === emoji && Number(r.user_id || 0) === Number(userId)
+    );
+    if (existingIdx >= 0) {
+      current.splice(existingIdx, 1);
+    } else {
+      current.push({ emoji, user_id: userId, user_name: userName });
+    }
+
+    const updRes = await db.query(
+      `UPDATE omnichannel_messages SET reactions_json = $1::jsonb WHERE id = $2 RETURNING *`,
+      [JSON.stringify(current), id]
+    );
+    const updated = updRes.rows[0];
+    emitRealtimeEvent('message.edited', {
+      conversationId: updated.conversation_id,
+      message: updated,
+    });
+    res.json({ message: updated });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Error al reaccionar' });
+  }
+});
+
+// Fijar / desfijar un mensaje en el chat
+router.post('/api/inbox/messages/:id/pin', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) return res.status(400).json({ error: 'ID inválido' });
+
+    const msgRes = await db.query('SELECT * FROM omnichannel_messages WHERE id = $1', [id]);
+    if (msgRes.rowCount === 0) return res.status(404).json({ error: 'Mensaje no encontrado' });
+    const nextPinned = !Boolean(msgRes.rows[0].is_pinned);
+
+    const updRes = await db.query(
+      `UPDATE omnichannel_messages SET is_pinned = $1 WHERE id = $2 RETURNING *`,
+      [nextPinned, id]
+    );
+    const updated = updRes.rows[0];
+    emitRealtimeEvent('message.edited', {
+      conversationId: updated.conversation_id,
+      message: updated,
+    });
+    res.json({ message: updated });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Error al fijar mensaje' });
   }
 });
 
@@ -1519,6 +2120,17 @@ router.post('/api/inbox/quick-replies', requireAuth, async (req: AuthenticatedRe
     
     }
 
+    let storedQrMediaUrl = media_url || '';
+    if (storedQrMediaUrl && storedQrMediaUrl.startsWith('data:')) {
+      const uploaded = await uploadMediaDataUrl({
+        dataUrl: storedQrMediaUrl,
+        filename: media_filename || cleanShortcut,
+        mimeType: media_mimetype,
+        folder: 'quick-replies',
+      });
+      storedQrMediaUrl = uploaded.url;
+    }
+
     const created = await db.query(
       `INSERT INTO quick_replies (shortcut, title, body, media_type, media_url, media_filename, media_mimetype)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -1528,7 +2140,7 @@ router.post('/api/inbox/quick-replies', requireAuth, async (req: AuthenticatedRe
         String(title).trim(),
         String(body || '').trim(),
         media_type || 'none',
-        media_url || '',
+        storedQrMediaUrl,
         media_filename || '',
         media_mimetype || '',
       ]
@@ -1559,6 +2171,17 @@ router.put('/api/inbox/quick-replies/:id', requireAuth, async (req: Authenticate
       .toLowerCase()
       .replace(/\s+/g, '_');
 
+    let storedQrMediaUrl = media_url || '';
+    if (storedQrMediaUrl && storedQrMediaUrl.startsWith('data:')) {
+      const uploaded = await uploadMediaDataUrl({
+        dataUrl: storedQrMediaUrl,
+        filename: media_filename || cleanShortcut,
+        mimeType: media_mimetype,
+        folder: 'quick-replies',
+      });
+      storedQrMediaUrl = uploaded.url;
+    }
+
     const updated = await db.query(
       `UPDATE quick_replies
        SET shortcut = $1,
@@ -1575,7 +2198,7 @@ router.put('/api/inbox/quick-replies/:id', requireAuth, async (req: Authenticate
         String(title || '').trim(),
         String(body || '').trim(),
         media_type || 'none',
-        media_url || '',
+        storedQrMediaUrl,
         media_filename || '',
         media_mimetype || '',
         id,
@@ -1674,6 +2297,57 @@ router.put('/api/inbox/conversations/:id/tags', requireAuth, async (req: Authent
   }
 });
 
+// Archivar / desarchivar conversación
+router.post('/api/inbox/conversations/:id/archive', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const convId = Number(req.params.id);
+    if (!Number.isFinite(convId)) return res.status(400).json({ error: 'ID inválido' });
+    const cur = await db.query('SELECT is_archived FROM omnichannel_conversations WHERE id = $1', [convId]);
+    if (cur.rowCount === 0) return res.status(404).json({ error: 'Conversación no encontrada' });
+    const nextArchived = !Boolean(cur.rows[0].is_archived);
+    const upd = await db.query(
+      'UPDATE omnichannel_conversations SET is_archived = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING *',
+      [nextArchived, convId]
+    );
+    emitRealtimeEvent('conversation.update', { conversation: upd.rows[0] });
+    res.json({ conversation: upd.rows[0] });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Error al archivar chat' });
+  }
+});
+
+// Cerrar / reabrir conversación
+router.post('/api/inbox/conversations/:id/close', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const convId = Number(req.params.id);
+    if (!Number.isFinite(convId)) return res.status(400).json({ error: 'ID inválido' });
+    const cur = await db.query('SELECT is_closed FROM omnichannel_conversations WHERE id = $1', [convId]);
+    if (cur.rowCount === 0) return res.status(404).json({ error: 'Conversación no encontrada' });
+    const nextClosed = !Boolean(cur.rows[0].is_closed);
+    const upd = await db.query(
+      'UPDATE omnichannel_conversations SET is_closed = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING *',
+      [nextClosed, convId]
+    );
+    emitRealtimeEvent('conversation.update', { conversation: upd.rows[0] });
+    res.json({ conversation: upd.rows[0] });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Error al cerrar chat' });
+  }
+});
+
+// Eliminar conversación completa
+router.delete('/api/inbox/conversations/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const convId = Number(req.params.id);
+    if (!Number.isFinite(convId)) return res.status(400).json({ error: 'ID inválido' });
+    await db.query('DELETE FROM omnichannel_conversations WHERE id = $1', [convId]);
+    emitRealtimeEvent('inbox.refresh', { deletedConversationId: convId });
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Error al eliminar chat' });
+  }
+});
+
 // Asignar etiquetas modernas a un Usuario / Agente
 router.put('/api/users/:id/tags', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
@@ -1750,6 +2424,7 @@ router.post('/api/inbox/conversations/:id/read', requireAuth, async (req: Authen
   try {
     const convId = Number(req.params.id);
     await db.query('UPDATE omnichannel_conversations SET unread_count = 0 WHERE id = $1', [convId]);
+    emitRealtimeEvent('conversation.update', { conversationId: convId, unreadCount: 0 });
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
@@ -1758,6 +2433,10 @@ router.post('/api/inbox/conversations/:id/read', requireAuth, async (req: Authen
 
 // Simular entrada de mensaje desde WhatsApp, Facebook, Instagram o TikTok (con respuesta de Chatbot si aplica)
 router.post('/api/inbox/simulate-incoming', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_SIMULATE_INCOMING !== 'true') {
+    res.status(403).json({ error: 'Endpoint deshabilitado en producción.' });
+    return;
+  }
   try {
     const { channel, customText } = req.body;
     const targetChannel = channel || 'whatsapp';
@@ -1769,7 +2448,7 @@ router.post('/api/inbox/simulate-incoming', requireAuth, async (req: Authenticat
 
     if (convRes.rowCount === 0) {
       res.status(404).json({ error: 'No hay conversación para ese canal.' });
-    
+      return;
     }
 
     const conv = convRes.rows[0];
@@ -1827,6 +2506,7 @@ router.post('/api/inbox/simulate-incoming', requireAuth, async (req: Authenticat
       [lastText, timeLabel, conv.id]
     );
 
+    emitRealtimeEvent('inbox.refresh', { reason: 'simulate_incoming', conversationId: conv.id });
     res.json({
       conversationId: conv.id,
       channel: targetChannel,
@@ -1843,7 +2523,7 @@ router.post('/api/inbox/whatsapp-broadcast', requireAuth, async (req: Authentica
     const { messageText } = req.body;
     if (!messageText || !String(messageText).trim()) {
       res.status(400).json({ error: 'Escriba el contenido del mensaje masivo.' });
-    
+      return;
     }
 
     const connRes = await db.query('SELECT * FROM channel_connections WHERE id = 1');
@@ -1854,14 +2534,14 @@ router.post('/api/inbox/whatsapp-broadcast', requireAuth, async (req: Authentica
         error:
           'Los Mensajes Masivos requieren el modo "WhatsApp Cloud API". Actualmente está en modo "Servidor QR (Solo Mensajes)". Cámbielo en Configuración -> Conexiones.',
       });
-    
+      return;
     }
 
     if (!conn.wa_mass_messaging_enabled) {
       res.status(400).json({
         error: 'La función de Mensajes Masivos está deshabilitada en su configuración de WhatsApp API.',
       });
-    
+      return;
     }
 
     const waConvs = await db.query(
@@ -1887,6 +2567,7 @@ router.post('/api/inbox/whatsapp-broadcast', requireAuth, async (req: Authentica
       );
     }
 
+    emitRealtimeEvent('inbox.refresh', { reason: 'wa_broadcast' });
     res.json({ sentCount: waConvs.rowCount });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
@@ -2212,6 +2893,599 @@ router.delete('/api/users/:id', requireAuth, async (req: AuthenticatedRequest, r
 
     await db.query('DELETE FROM users WHERE id = $1', [userId]);
     res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// ============================================================================
+// RESUMEN DE PLAN Y ALMACENAMIENTO DE LA CUENTA (Offcanvas Empresa + Conexiones)
+// ============================================================================
+router.get('/api/storage/summary', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const summary = await getStorageUsageSummary();
+    res.json({ storage: summary });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// ============================================================================
+// MÓDULO MODO DIOS (Super Administrador: Diagnóstico, Planes, Cuotas, Limpieza, Backups, Impersonar)
+// ============================================================================
+async function isSuperAdminUser(userId: number): Promise<boolean> {
+  const res = await db.query(
+    `SELECT u.role_id, r.name as role_name, r.is_system
+     FROM users u
+     JOIN roles r ON r.id = u.role_id
+     WHERE u.id = $1`,
+    [userId]
+  );
+  if (res.rowCount === 0) return false;
+  const row = res.rows[0];
+  return (
+    Number(row.role_id) === 1 ||
+    String(row.role_name || '').toLowerCase().includes('super admin')
+  );
+}
+
+async function requireGodMode(req: AuthenticatedRequest, res: Response): Promise<boolean> {
+  if (!req.user) {
+    res.status(401).json({ error: 'Sesión requerida.' });
+    return false;
+  }
+  const ok = await isSuperAdminUser(req.user.userId);
+  if (!ok) {
+    res.status(403).json({ error: 'Acceso restringido exclusivamente a Modo Dios (Super Administrador).' });
+    return false;
+  }
+  return true;
+}
+
+router.get('/api/god-mode/overview', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
+  try {
+    const [
+      storage,
+      r2Cfg,
+      usersRes,
+      convCountRes,
+      msgCountRes,
+      qrCountRes,
+      notesCountRes,
+      filesRes,
+      settingsRes,
+    ] = await Promise.all([
+      getStorageUsageSummary(),
+      getEffectiveR2Config(),
+      db.query(
+        `SELECT u.id, u.full_name, u.email, u.status, u.avatar_url, u.last_login,
+                r.name as role_name, r.badge_color as role_color
+         FROM users u
+         JOIN roles r ON r.id = u.role_id
+         ORDER BY u.id ASC`
+      ),
+      db.query('SELECT COUNT(*)::int AS total FROM omnichannel_conversations'),
+      db.query('SELECT COUNT(*)::int AS total FROM omnichannel_messages'),
+      db.query('SELECT COUNT(*)::int AS total FROM quick_replies'),
+      db.query('SELECT COUNT(*)::int AS total FROM conversation_notes'),
+      db.query(
+        `SELECT id, storage_provider, object_key, public_url, filename, mime_type, folder,
+                size_bytes, original_size_bytes, created_at
+         FROM storage_files
+         ORDER BY created_at DESC
+         LIMIT 150`
+      ),
+      db.query('SELECT * FROM system_settings WHERE id = 1'),
+    ]);
+
+    const waRuntime = getWhatsAppQrRuntimeState();
+    const mem = process.memoryUsage();
+
+    res.json({
+      diagnostics: {
+        dbEngine: db.getEngineMode(),
+        nodeVersion: process.version,
+        platform: `${os.platform()} ${os.arch()}`,
+        uptimeSec: Math.round(process.uptime()),
+        rssMb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
+        heapUsedMb: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
+        totalMemMb: Math.round(os.totalmem() / 1024 / 1024),
+        freeMemMb: Math.round(os.freemem() / 1024 / 1024),
+        sseClients: getRealtimeClientCount(),
+        whatsappStatus: waRuntime.status,
+        whatsappPhone: waRuntime.phone || '',
+        r2Configured: isR2Configured(r2Cfg),
+        r2Bucket: r2Cfg.bucketName || '',
+        counts: {
+          users: usersRes.rowCount || 0,
+          conversations: convCountRes.rows[0]?.total || 0,
+          messages: msgCountRes.rows[0]?.total || 0,
+          quickReplies: qrCountRes.rows[0]?.total || 0,
+          notes: notesCountRes.rows[0]?.total || 0,
+        },
+      },
+      storage,
+      settings: settingsRes.rows[0] || {},
+      users: usersRes.rows,
+      files: filesRes.rows,
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.put('/api/god-mode/plan', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
+  try {
+    const b = req.body || {};
+    const updated = await db.query(
+      `UPDATE system_settings SET
+        plan_name = COALESCE($1, plan_name),
+        plan_price_usd = COALESCE($2, plan_price_usd),
+        plan_status = COALESCE($3, plan_status),
+        plan_start_date = COALESCE($4, plan_start_date),
+        plan_renewal_date = COALESCE($5, plan_renewal_date),
+        storage_quota_gb = COALESCE($6, storage_quota_gb),
+        storage_extra_price_usd = COALESCE($7, storage_extra_price_usd),
+        storage_upgrade_url = COALESCE($8, storage_upgrade_url),
+        updated_at = CURRENT_TIMESTAMP
+       WHERE id = 1
+       RETURNING *`,
+      [
+        b.plan_name !== undefined ? String(b.plan_name).trim() : null,
+        b.plan_price_usd !== undefined ? Number(b.plan_price_usd) : null,
+        b.plan_status !== undefined ? String(b.plan_status).trim() : null,
+        b.plan_start_date !== undefined ? String(b.plan_start_date).trim() : null,
+        b.plan_renewal_date !== undefined ? String(b.plan_renewal_date).trim() : null,
+        b.storage_quota_gb !== undefined ? Math.max(0.5, Number(b.storage_quota_gb)) : null,
+        b.storage_extra_price_usd !== undefined ? Math.max(0, Number(b.storage_extra_price_usd)) : null,
+        b.storage_upgrade_url !== undefined ? String(b.storage_upgrade_url).trim() : null,
+      ]
+    );
+    const storage = await getStorageUsageSummary();
+    emitRealtimeEvent('storage.updated', { storage });
+    res.json({ settings: updated.rows[0], storage });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.delete('/api/god-mode/storage/files/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'ID de archivo inválido' });
+      return;
+    }
+    const result = await deleteStorageFileById(id);
+    const storage = await getStorageUsageSummary();
+    res.json({ ...result, storage });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.post('/api/god-mode/storage/cleanup', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
+  try {
+    const { olderThanDays, folder, all } = req.body || {};
+    const result = await cleanupStorageFiles({
+      olderThanDays: olderThanDays ? Number(olderThanDays) : undefined,
+      folder: folder ? String(folder) : undefined,
+      all: Boolean(all),
+    });
+    const storage = await getStorageUsageSummary();
+    res.json({ ...result, storage });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.get('/api/god-mode/backup/download', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
+  try {
+    const [
+      settingsRes,
+      rolesRes,
+      permsRes,
+      usersRes,
+      connRes,
+      tagsRes,
+      qrRes,
+      convsRes,
+      msgsRes,
+      notesRes,
+      filesRes,
+    ] = await Promise.all([
+      db.query('SELECT * FROM system_settings'),
+      db.query('SELECT * FROM roles'),
+      db.query('SELECT * FROM role_permissions'),
+      db.query(
+        'SELECT id, full_name, email, phone, job_title, department, role_id, avatar_url, status, monthly_quota, tags_json, last_login, created_at FROM users'
+      ),
+      db.query('SELECT * FROM channel_connections'),
+      db.query('SELECT * FROM crm_tags'),
+      db.query('SELECT * FROM quick_replies'),
+      db.query('SELECT * FROM omnichannel_conversations'),
+      db.query('SELECT * FROM omnichannel_messages'),
+      db.query('SELECT * FROM conversation_notes'),
+      db.query('SELECT * FROM storage_files'),
+    ]);
+
+    const companySlug = String(settingsRes.rows[0]?.commercial_name || 'crm')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filename = `backup-${companySlug || 'crm'}-${stamp}.json`;
+
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      version: '1.0',
+      dbEngine: db.getEngineMode(),
+      tables: {
+        system_settings: settingsRes.rows,
+        roles: rolesRes.rows,
+        role_permissions: permsRes.rows,
+        users: usersRes.rows,
+        channel_connections: connRes.rows,
+        crm_tags: tagsRes.rows,
+        quick_replies: qrRes.rows,
+        omnichannel_conversations: convsRes.rows,
+        omnichannel_messages: msgsRes.rows,
+        conversation_notes: notesRes.rows,
+        storage_files: filesRes.rows,
+      },
+    };
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(JSON.stringify(payload, null, 2));
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.post('/api/god-mode/impersonate', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
+  try {
+    const targetUserId = Number(req.body?.userId);
+    if (!Number.isFinite(targetUserId)) {
+      res.status(400).json({ error: 'Usuario inválido.' });
+      return;
+    }
+    const userRes = await db.query(
+      `SELECT id, full_name, email, phone, job_title, department, role_id, avatar_url, status, monthly_quota
+       FROM users WHERE id = $1`,
+      [targetUserId]
+    );
+    if (userRes.rowCount === 0) {
+      res.status(404).json({ error: 'Usuario no encontrado.' });
+      return;
+    }
+    const target = userRes.rows[0];
+    const role = await getRoleWithPermissions(target.role_id);
+    const token = signToken({
+      userId: target.id,
+      email: target.email,
+      roleId: target.role_id,
+    });
+    res.json({ token, user: target, role });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// ============================================================================
+// PUENTE EN TIEMPO REAL CON EL PANEL MAESTRO (app.midominio.com)
+// ============================================================================
+function verifyMasterBridgeKey(req: Request, res: Response): boolean {
+  const cfg = getMasterAgentConfig();
+  const provided = String(req.headers['x-instance-key'] || '').trim();
+  if (!cfg.instanceKey || !provided || provided !== cfg.instanceKey) {
+    res.status(401).json({ error: 'Llave de instancia (x-instance-key) inválida o no configurada.' });
+    return false;
+  }
+  return true;
+}
+
+router.get('/api/master-bridge/telemetry', async (req: Request, res: Response) => {
+  if (!verifyMasterBridgeKey(req, res)) return;
+  try {
+    const telemetry = await collectInstanceTelemetry();
+    res.json(telemetry);
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.post('/api/master-bridge/sync', async (req: Request, res: Response) => {
+  if (!verifyMasterBridgeKey(req, res)) return;
+  try {
+    await applyMasterDirectives(req.body || {});
+    const telemetry = await collectInstanceTelemetry();
+    pushHeartbeatToMaster().catch(() => {});
+    res.json({ ok: true, telemetry });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.get('/api/master-bridge/files', async (req: Request, res: Response) => {
+  if (!verifyMasterBridgeKey(req, res)) return;
+  try {
+    const filesRes = await db.query(
+      `SELECT id, storage_provider, object_key, public_url, filename, mime_type, folder,
+              size_bytes, original_size_bytes, created_at
+       FROM storage_files
+       ORDER BY created_at DESC
+       LIMIT 200`
+    );
+    const storage = await getStorageUsageSummary();
+    res.json({ files: filesRes.rows, storage });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.delete('/api/master-bridge/files/:id', async (req: Request, res: Response) => {
+  if (!verifyMasterBridgeKey(req, res)) return;
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'ID inválido' });
+      return;
+    }
+    const result = await deleteStorageFileById(id);
+    const storage = await getStorageUsageSummary();
+    pushHeartbeatToMaster().catch(() => {});
+    res.json({ ...result, storage });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.post('/api/master-bridge/cleanup', async (req: Request, res: Response) => {
+  if (!verifyMasterBridgeKey(req, res)) return;
+  try {
+    const { olderThanDays, folder, all } = req.body || {};
+    const result = await cleanupStorageFiles({
+      olderThanDays: olderThanDays ? Number(olderThanDays) : undefined,
+      folder: folder ? String(folder) : undefined,
+      all: Boolean(all),
+    });
+    const storage = await getStorageUsageSummary();
+    pushHeartbeatToMaster().catch(() => {});
+    res.json({ ...result, storage });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.get('/api/master-bridge/backup', async (req: Request, res: Response) => {
+  if (!verifyMasterBridgeKey(req, res)) return;
+  try {
+    const [
+      settingsRes,
+      rolesRes,
+      permsRes,
+      usersRes,
+      connRes,
+      tagsRes,
+      qrRes,
+      convsRes,
+      msgsRes,
+      notesRes,
+      filesRes,
+    ] = await Promise.all([
+      db.query('SELECT * FROM system_settings'),
+      db.query('SELECT * FROM roles'),
+      db.query('SELECT * FROM role_permissions'),
+      db.query(
+        'SELECT id, full_name, email, phone, job_title, department, role_id, avatar_url, status, monthly_quota, tags_json, last_login, created_at FROM users'
+      ),
+      db.query('SELECT * FROM channel_connections'),
+      db.query('SELECT * FROM crm_tags'),
+      db.query('SELECT * FROM quick_replies'),
+      db.query('SELECT * FROM omnichannel_conversations'),
+      db.query('SELECT * FROM omnichannel_messages'),
+      db.query('SELECT * FROM conversation_notes'),
+      db.query('SELECT * FROM storage_files'),
+    ]);
+
+    const companySlug = String(settingsRes.rows[0]?.commercial_name || 'crm')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filename = `backup-${companySlug || 'crm'}-${stamp}.json`;
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(
+      JSON.stringify(
+        {
+          exportedAt: new Date().toISOString(),
+          version: '1.0',
+          dbEngine: db.getEngineMode(),
+          tables: {
+            system_settings: settingsRes.rows,
+            roles: rolesRes.rows,
+            role_permissions: permsRes.rows,
+            users: usersRes.rows,
+            channel_connections: connRes.rows,
+            crm_tags: tagsRes.rows,
+            quick_replies: qrRes.rows,
+            omnichannel_conversations: convsRes.rows,
+            omnichannel_messages: msgsRes.rows,
+            conversation_notes: notesRes.rows,
+            storage_files: filesRes.rows,
+          },
+        },
+        null,
+        2
+      )
+    );
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.post('/api/master-bridge/sso-token', async (req: Request, res: Response) => {
+  if (!verifyMasterBridgeKey(req, res)) return;
+  try {
+    const userRes = await db.query(
+      `SELECT id, email, role_id, full_name FROM users ORDER BY role_id ASC, id ASC LIMIT 1`
+    );
+    if (userRes.rowCount === 0) {
+      res.status(404).json({ error: 'No hay usuarios registrados en esta instancia.' });
+      return;
+    }
+    const u = userRes.rows[0];
+    const token = signToken({ userId: u.id, email: u.email, roleId: u.role_id });
+    res.json({ token, user: u });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// ============================================================================
+// PESTAÑA 6 DE CONFIGURACIÓN: ACTUALIZACIÓN DEL SISTEMA Y VINCULACIÓN POR LLAVE API
+// ============================================================================
+function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/i, '').split('.').map((n) => Number(n) || 0);
+  const pb = b.replace(/^v/i, '').split('.').map((n) => Number(n) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+async function buildUpdateStatusPayload(forceGitHub = true) {
+  const currentVersion = getCurrentAppVersion();
+  const sRes = await db.query(
+    'SELECT latest_available_version, latest_release_notes FROM system_settings WHERE id = 1'
+  );
+  const row = sRes.rows[0] || {};
+  const gh = forceGitHub ? await checkGitHubUpdates() : null;
+
+  let latestVersion = String(row.latest_available_version || currentVersion).trim() || currentVersion;
+  let releaseNotes = String(row.latest_release_notes || '');
+
+  if (gh && !gh.repoEmpty) {
+    if (compareGitHubSemver(gh.latestVersion, latestVersion) > 0) {
+      latestVersion = gh.latestVersion;
+    }
+    if (gh.releaseNotes) {
+      releaseNotes = gh.releaseNotes;
+    }
+  }
+
+  const hasUpdate =
+    compareSemver(latestVersion, currentVersion) > 0 || Boolean(gh?.hasUpdate);
+  const cfg = getMasterAgentConfig();
+  const agent = getMasterAgentStatus();
+  return {
+    currentVersion,
+    latestVersion,
+    hasUpdate,
+    releaseNotes,
+    github: gh,
+    paired: Boolean(cfg.masterUrl && cfg.instanceKey),
+    masterUrl: cfg.masterUrl,
+    agent,
+  };
+}
+
+router.get('/api/system/update-status', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    res.json(await buildUpdateStatusPayload(true));
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.post('/api/system/check-updates', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    await pushHeartbeatToMaster();
+    res.json(await buildUpdateStatusPayload(true));
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.post('/api/system/apply-update', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
+  try {
+    const result = await applySafeGitHubUpdate();
+    res.json(result);
+    if (req.body?.autoRestart) {
+      setTimeout(() => {
+        console.log('[UPDATER] Reiniciando proceso para cargar la nueva versión compilada...');
+        process.exit(0);
+      }, 1500);
+    }
+  } catch (err) {
+    res.status(500).json({ ok: false, error: (err as Error).message });
+  }
+});
+
+router.post('/api/system/master-pair', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { pairingKey, masterUrl, instanceKey } = req.body || {};
+    let resolvedUrl = String(masterUrl || '').trim().replace(/\/+$/, '');
+    let resolvedKey = String(instanceKey || '').trim();
+
+    if (pairingKey) {
+      const decoded = decodePairingKey(String(pairingKey));
+      if (!decoded) {
+        res.status(400).json({
+          error: 'Llave de vinculación inválida. Copia la llave completa (NCRM-...) desde tu Panel Maestro.',
+        });
+        return;
+      }
+      resolvedUrl = decoded.masterUrl;
+      resolvedKey = decoded.instanceKey;
+    }
+
+    if (!resolvedUrl || !resolvedKey) {
+      res.status(400).json({ error: 'Ingresa una Llave de Vinculación (NCRM-...) o la URL + Instance Key.' });
+      return;
+    }
+
+    await db.query(
+      `UPDATE channel_connections
+       SET master_panel_url = $1, master_instance_key = $2, updated_at = CURRENT_TIMESTAMP
+       WHERE id = 1`,
+      [resolvedUrl, resolvedKey]
+    );
+
+    await startMasterPanelAgent();
+    const payload = await buildUpdateStatusPayload();
+    res.json({
+      ok: payload.agent.connected,
+      message: payload.agent.connected
+        ? `CRM vinculado en tiempo real con ${resolvedUrl}`
+        : `Llave guardada, pero no se pudo contactar ${resolvedUrl} (${payload.agent.lastError || 'verifica que el Panel Maestro esté activo'}).`,
+      ...payload,
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+router.post('/api/system/master-unpair', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    await db.query(
+      `UPDATE channel_connections
+       SET master_panel_url = '', master_instance_key = '', updated_at = CURRENT_TIMESTAMP
+       WHERE id = 1`
+    );
+    await startMasterPanelAgent();
+    res.json({ ok: true, ...(await buildUpdateStatusPayload()) });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
   }

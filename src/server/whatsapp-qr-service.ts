@@ -6,6 +6,7 @@ import { promisify } from 'util';
 import QRCode from 'qrcode';
 import pino from 'pino';
 import { db } from './db';
+import { emitRealtimeEvent } from './realtime';
 
 const execPromise = promisify(exec);
 
@@ -74,6 +75,7 @@ let isStarting = false;
 let socketGenerationId = 0;
 let cachedWaVersion: [number, number, number] | null = null;
 let qrWaiters: Array<(qr: string | null) => void> = [];
+let reconnectAttempts = 0;
 
 interface KnownContact {
   id?: string;
@@ -376,6 +378,7 @@ function touchSync(idleMs = 10000) {
     historyQueue
       .then(() => {
         syncState.active = false;
+        emitRealtimeEvent('inbox.refresh', { reason: 'wa_sync_complete' });
       })
       .catch(() => {
         syncState.active = false;
@@ -654,12 +657,15 @@ export async function syncRecentChatsFromSessionDiskAndContacts(sock?: any) {
   }
 }
 
-async function processIncomingOrHistoryMessages(messages: any[]) {
+async function processIncomingOrHistoryMessages(messages: any[], isRealtime = false) {
   if (!Array.isArray(messages)) return;
 
   for (const msg of messages) {
     syncState.processedMessages++;
     if (syncState.processedMessages % 20 === 0) {
+      if (syncState.active) {
+        emitRealtimeEvent('wa.sync', getWhatsAppSyncState());
+      }
       await new Promise<void>((r) => setImmediate(r));
     }
     try {
@@ -781,10 +787,12 @@ async function processIncomingOrHistoryMessages(messages: any[]) {
         [convId]
       );
 
-      await db.query(
+      const insertRes = await db.query(
         `INSERT INTO omnichannel_messages
          (conversation_id, sender_type, sender_name, body, delivery_via, time_label, media_type, media_url, media_filename, media_mimetype, wa_message_id)
-         VALUES ($1, $2, $3, $4, 'wa-qr', $5, $6, $7, $8, $9, $10)`,
+         VALUES ($1, $2, $3, $4, 'wa-qr', $5, $6, $7, $8, $9, $10)
+         ON CONFLICT (wa_message_id) WHERE wa_message_id <> '' DO NOTHING
+         RETURNING *`,
         [
           convId,
           isFromMe ? 'agent' : 'contact',
@@ -798,6 +806,32 @@ async function processIncomingOrHistoryMessages(messages: any[]) {
           waMsgId,
         ]
       );
+
+      if ((insertRes.rowCount ?? 0) > 0 && (isRealtime || !syncState.active)) {
+        const convRowRes = await db.query('SELECT * FROM omnichannel_conversations WHERE id = $1 LIMIT 1', [convId]);
+        const convRow = convRowRes.rows[0];
+        emitRealtimeEvent('message.new', {
+          conversationId: convId,
+          message: insertRes.rows[0],
+          conversation: convRow
+            ? {
+                ...convRow,
+                estimated_value: Number(convRow.estimated_value),
+                tags_json:
+                  typeof convRow.tags_json === 'string'
+                    ? convRow.tags_json
+                    : JSON.stringify(Array.isArray(convRow.tags_json) ? convRow.tags_json : []),
+              }
+            : null,
+        });
+
+        // Ejecutar Motor de Bot CRM en tiempo real solo para mensajes entrantes de clientes
+        if (isRealtime && !isFromMe && String(textBody).trim()) {
+          import('./bot-engine')
+            .then(({ handleIncomingMessageForBot }) => handleIncomingMessageForBot(convId, String(textBody).trim()))
+            .catch((botErr) => console.warn('[BotEngine] Error procesando mensaje entrante:', botErr?.message || botErr));
+        }
+      }
     } catch (err) {
       console.error('[WA-QR] Error guardando mensaje de WhatsApp:', err);
     }
@@ -1019,6 +1053,7 @@ export async function startWhatsAppQrSocket(forceReset = false): Promise<void> {
           currentQrDataUrl = qrDataUrl;
           currentStatus = 'awaiting_scan';
           await syncStateToDb('awaiting_scan', qrDataUrl);
+          emitRealtimeEvent('wa.status', getWhatsAppQrRuntimeState());
           notifyQrWaiters(qrDataUrl);
         } catch (qrErr) {
           console.error('[WA-QR] Error generando imagen QR:', qrErr);
@@ -1026,6 +1061,7 @@ export async function startWhatsAppQrSocket(forceReset = false): Promise<void> {
       }
 
       if (connection === 'open') {
+        reconnectAttempts = 0;
         currentQrDataUrl = null;
         currentStatus = 'connected';
         const userJid = sock.user?.id || state.creds?.me?.id || '';
@@ -1043,6 +1079,7 @@ export async function startWhatsAppQrSocket(forceReset = false): Promise<void> {
           formattedPhone,
           deviceLabel
         );
+        emitRealtimeEvent('wa.status', getWhatsAppQrRuntimeState());
         touchSync(25000);
         notifyQrWaiters(null);
         console.log(`[WA-QR] Sesion de WhatsApp vinculada exitosamente: ${formattedPhone} (${userName})`);
@@ -1073,7 +1110,9 @@ export async function startWhatsAppQrSocket(forceReset = false): Promise<void> {
           clearAuthDirectory();
           currentQrDataUrl = null;
           currentStatus = 'awaiting_scan';
+          reconnectAttempts = 0;
           await syncStateToDb('awaiting_scan', 'GENERATING_NEW_QR', '', '');
+          emitRealtimeEvent('wa.status', getWhatsAppQrRuntimeState());
           await db.query("DELETE FROM omnichannel_conversations WHERE channel = 'whatsapp'").catch(() => {});
           isStarting = false;
           setTimeout(() => {
@@ -1081,16 +1120,18 @@ export async function startWhatsAppQrSocket(forceReset = false): Promise<void> {
           }, 1200);
         } else {
           isStarting = false;
+          reconnectAttempts++;
+          const delayMs = Math.min(30000, 1000 * Math.pow(2, Math.min(reconnectAttempts - 1, 5)));
           setTimeout(() => {
             startWhatsAppQrSocket(false).catch(() => {});
-          }, 800);
+          }, delayMs);
         }
       }
     });
 
     sock.ev.on('messages.upsert', async (event: any) => {
       if (!event?.messages) return;
-      await processIncomingOrHistoryMessages(event.messages);
+      await processIncomingOrHistoryMessages(event.messages, event.type === 'notify');
     });
 
     // Actualización de estado de entrega de WhatsApp (1 check sent, 2 check gray delivered, 2 check blue read)
@@ -1108,10 +1149,24 @@ export async function startWhatsAppQrSocket(forceReset = false): Promise<void> {
         } else if (status === 2) {
           deliveryStatus = 'sent';
         }
-        await db.query(
-          `UPDATE omnichannel_messages SET delivery_status = $1 WHERE wa_message_id = $2`,
+        const updRes = await db.query<{
+          id: number;
+          conversation_id: number;
+          delivery_status: string;
+          wa_message_id: string;
+        }>(
+          `UPDATE omnichannel_messages SET delivery_status = $1 WHERE wa_message_id = $2 RETURNING id, conversation_id, delivery_status, wa_message_id`,
           [deliveryStatus, id]
-        ).catch(() => {});
+        ).catch(() => ({ rowCount: 0, rows: [] }));
+
+        for (const row of updRes.rows || []) {
+          emitRealtimeEvent('message.status', {
+            messageId: row.id,
+            conversationId: row.conversation_id,
+            waMessageId: row.wa_message_id,
+            deliveryStatus: row.delivery_status,
+          });
+        }
       }
     });
   } catch (err) {

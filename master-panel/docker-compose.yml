@@ -1,0 +1,40 @@
+services:
+  master-postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nexus_master}
+      POSTGRES_USER: ${POSTGRES_USER:-master}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cambiar_clave_maestra}
+    volumes:
+      - master_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-master} -d ${POSTGRES_DB:-nexus_master}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  master-panel:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      master-postgres:
+        condition: service_healthy
+    ports:
+      - "${MASTER_PORT:-4000}:4000"
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-master}:${POSTGRES_PASSWORD:-cambiar_clave_maestra}@master-postgres:5432/${POSTGRES_DB:-nexus_master}
+      MASTER_DOMAIN: ${MASTER_DOMAIN:-app.midominio.com}
+      MASTER_JWT_SECRET: ${MASTER_JWT_SECRET:-cambia_este_secreto_maestro}
+      MASTER_ADMIN_EMAIL: ${MASTER_ADMIN_EMAIL:-admin@midominio.com}
+      MASTER_ADMIN_PASSWORD: ${MASTER_ADMIN_PASSWORD:-Admin123!}
+    volumes:
+      - master_data:/app/data
+
+volumes:
+  master_pgdata:
+  master_data:

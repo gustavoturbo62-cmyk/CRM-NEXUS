@@ -58,11 +58,16 @@ class DatabaseManager {
       this.pglite = new PGlite(dataDir);
       await this.pglite.waitReady;
     } catch (pgErr) {
-      console.warn('[DB] Almacén PGlite con checkpoint interrumpido, autoreparando almacén:', (pgErr as Error).message);
+      const backupDir = `${dataDir}.backup.${Date.now()}`;
+      console.warn(
+        `[DB] Almacén PGlite con checkpoint interrumpido (${(pgErr as Error).message}). Moviendo respaldo a ${backupDir} antes de reinicializar.`
+      );
       try {
-        fs.rmSync(dataDir, { recursive: true, force: true });
-      } catch {
-        // ignore
+        if (fs.existsSync(dataDir)) {
+          fs.renameSync(dataDir, backupDir);
+        }
+      } catch (renameErr) {
+        console.error('[DB] No se pudo respaldar la carpeta corrupta:', (renameErr as Error).message);
       }
       fs.mkdirSync(dataDir, { recursive: true });
       this.pglite = new PGlite(dataDir);

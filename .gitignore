@@ -4,12 +4,17 @@ node_modules/
 # Build output
 dist/
 
-# Environment variables & secrets
+# Environment variables & secrets (NEVER overwritten on update)
 .env
 .env.*
+!.env.example
+!master-panel/.env.example
 
-# Runtime data (DB, WhatsApp session, media)
+# Runtime data (DB, WhatsApp session, media, uploads, backups)
 data/
+master-panel/data/
+master-panel/dist/
+master-panel/node_modules/
 
 # Scratch / temporary files
 scratch/

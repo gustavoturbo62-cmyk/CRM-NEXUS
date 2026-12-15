@@ -10,6 +10,8 @@ import {
   QuickReplyItem,
   CrmTagItem,
   ConversationNoteItem,
+  StorageUsageSummary,
+  GodModeOverview,
 } from './types';
 import {
   applyGlobalSystemRules,
@@ -35,18 +37,85 @@ import {
   renderMinimalTagPill,
   openTagsManagerModal,
 } from './inbox-and-connections';
+import {
+  GodModeState,
+  openAccountPlanOffcanvas,
+  renderGodModeModuleHtml,
+  bindGodModeEvents,
+  computePlanExpiryState,
+  buildPlanRenewalWhatsAppUrl,
+  formatShortDate,
+  openM3DatePicker,
+  openM3SelectPopover,
+} from './god-mode';
+import {
+  BotBuilderState,
+  createInitialBotBuilderState,
+  renderBotBuilderModuleHtml,
+  bindBotBuilderEvents,
+} from './bot-builder';
+import {
+  CrmModuleState,
+  createInitialCrmState,
+  renderCrmModuleHtml,
+  bindCrmModuleEvents,
+} from './crm-module';
+import {
+  TicketsModuleState,
+  createInitialTicketsState,
+  renderTicketsModuleHtml,
+  bindTicketsModuleEvents,
+} from './tickets-module';
+import {
+  SurveysModuleState,
+  createInitialSurveysState,
+  renderSurveysModuleHtml,
+  bindSurveysModuleEvents,
+} from './surveys-module';
+import { BotFlowItem, CrmStageItem, CrmDealItem, CrmContactItem, CrmTicketItem, SurveyDashboardData } from './types';
 
 interface AppState {
   token: string | null;
   user: UserItem | null;
   settings: SystemSettings | null;
   dbEngine: string;
-  activeModule: 'mensajes' | 'configuracion';
-  activeConfigTab: 'global' | 'personalization' | 'roles-users' | 'connections';
+  activeModule: 'mensajes' | 'chatbot' | 'crm' | 'tickets' | 'encuestas' | 'configuracion' | 'modo-dios';
+  activeConfigTab: 'global' | 'personalization' | 'roles-users' | 'connections' | 'chat-theme' | 'updates';
+  updateStatus: {
+    currentVersion: string;
+    latestVersion: string;
+    hasUpdate: boolean;
+    releaseNotes: string;
+    github?: {
+      repo: string;
+      repoUrl: string;
+      branch: string;
+      localCommit: string;
+      remoteCommit: string;
+      remoteCommitMessage: string;
+      repoEmpty: boolean;
+      checkedAt: string;
+      error?: string;
+    } | null;
+    paired: boolean;
+    masterUrl: string;
+    agent: {
+      connected: boolean;
+      masterUrl: string;
+      lastHeartbeatAt: string | null;
+      lastError: string | null;
+    };
+  } | null;
   modulesCatalog: ModuleCatalogItem[];
   roles: RoleItem[];
   users: UserItem[];
   omnichannel: OmnichannelSubState;
+  botBuilder: BotBuilderState;
+  crm: CrmModuleState;
+  tickets: TicketsModuleState;
+  surveys: SurveysModuleState;
+  storageSummary: StorageUsageSummary | null;
+  godMode: GodModeState;
   mobileSidebarOpen: boolean;
   simulateMobileTableCards: boolean;
   deferredPwaPrompt: any;
@@ -59,6 +128,7 @@ const state: AppState = {
   dbEngine: 'PostgreSQL',
   activeModule: 'mensajes',
   activeConfigTab: 'global',
+  updateStatus: null,
   modulesCatalog: [],
   roles: [],
   users: [],
@@ -78,10 +148,138 @@ const state: AppState = {
     pendingAttachment: null,
     replyingTo: null,
   },
+  botBuilder: createInitialBotBuilderState(),
+  crm: createInitialCrmState(),
+  tickets: createInitialTicketsState(),
+  surveys: createInitialSurveysState(),
+  storageSummary: null,
+  godMode: {
+    activeTab: 'diagnostico',
+    loading: false,
+    overview: null,
+  },
   mobileSidebarOpen: false,
   simulateMobileTableCards: false,
   deferredPwaPrompt: null,
 };
+
+function isSuperAdminUser(): boolean {
+  if (!state.user) return false;
+  return (
+    Number(state.user.role_id) === 1 ||
+    String(state.user.role?.name || '').toLowerCase().includes('super admin')
+  );
+}
+
+async function fetchStorageSummary(): Promise<StorageUsageSummary | null> {
+  if (!state.token) return null;
+  try {
+    const res = await apiFetch<{ storage: StorageUsageSummary }>('/api/storage/summary');
+    state.storageSummary = res.storage;
+    return res.storage;
+  } catch {
+    return state.storageSummary;
+  }
+}
+
+window.addEventListener('crm:storage-updated', (ev: Event) => {
+  const fresh = (ev as CustomEvent<StorageUsageSummary>).detail;
+  if (!fresh) return;
+  state.storageSummary = fresh;
+  if (state.godMode.overview) {
+    state.godMode.overview.storage = fresh;
+    if (state.activeModule === 'modo-dios') {
+      renderMainWorkspace();
+    }
+  }
+});
+
+async function loadGodModeOverview(): Promise<void> {
+  if (!state.token || !isSuperAdminUser()) return;
+  state.godMode.loading = true;
+  if (state.activeModule === 'modo-dios') renderMainWorkspace();
+  try {
+    const ov = await apiFetch<GodModeOverview>('/api/god-mode/overview');
+    state.godMode.overview = ov;
+    state.storageSummary = ov.storage;
+    if (ov.settings) {
+      state.settings = { ...(state.settings || DEFAULT_SYSTEM_SETTINGS), ...ov.settings };
+    }
+  } catch (err) {
+    showSystemToast('Modo Dios', (err as Error).message, 'danger');
+  } finally {
+    state.godMode.loading = false;
+    if (state.activeModule === 'modo-dios') renderMainWorkspace();
+  }
+}
+
+async function loadBotFlows(): Promise<void> {
+  if (!state.token) return;
+  try {
+    const res = await apiFetch<{ flows: BotFlowItem[] }>('/api/bots');
+    state.botBuilder.flows = res.flows || [];
+    if (!state.botBuilder.selectedFlowId && state.botBuilder.flows.length > 0) {
+      state.botBuilder.selectedFlowId = state.botBuilder.flows[0].id;
+    }
+  } catch (err) {
+    showSystemToast('Chatbot Builder', (err as Error).message, 'danger');
+  } finally {
+    if (state.activeModule === 'chatbot') renderMainWorkspace();
+  }
+}
+
+async function loadCrmOverview(): Promise<void> {
+  if (!state.token) return;
+  try {
+    const res = await apiFetch<{
+      stages: CrmStageItem[];
+      deals: CrmDealItem[];
+      contacts: CrmContactItem[];
+      users: UserItem[];
+    }>('/api/crm/overview');
+    state.crm.stages = res.stages || [];
+    state.crm.deals = res.deals || [];
+    state.crm.contacts = res.contacts || [];
+    state.crm.users = res.users || state.users;
+  } catch (err) {
+    showSystemToast('CRM Pipeline', (err as Error).message, 'danger');
+  } finally {
+    if (state.activeModule === 'crm') renderMainWorkspace();
+  }
+}
+
+async function loadTicketsData(): Promise<void> {
+  if (!state.token) return;
+  try {
+    const res = await apiFetch<{
+      tickets: CrmTicketItem[];
+      users: UserItem[];
+      conversations: TicketsModuleState['conversations'];
+    }>('/api/tickets');
+    state.tickets.tickets = res.tickets || [];
+    state.tickets.users = res.users || state.users;
+    state.tickets.conversations = res.conversations || [];
+    if (!state.tickets.selectedTicketId && state.tickets.tickets.length > 0) {
+      state.tickets.selectedTicketId = state.tickets.tickets[0].id;
+    }
+  } catch (err) {
+    showSystemToast('Tickets', (err as Error).message, 'danger');
+  } finally {
+    if (state.activeModule === 'tickets') renderMainWorkspace();
+  }
+}
+
+async function loadSurveysDashboard(): Promise<void> {
+  if (!state.token) return;
+  try {
+    const res = await apiFetch<SurveyDashboardData>('/api/surveys/dashboard');
+    state.surveys.data = res;
+  } catch (err) {
+    showSystemToast('Encuestas', (err as Error).message, 'danger');
+  } finally {
+    if (state.activeModule === 'encuestas') renderMainWorkspace();
+  }
+}
 
 // ============================================================================
 // REGISTRO DE SERVICE WORKER Y EVENTOS PWA
@@ -485,6 +683,15 @@ function renderMainWorkspace(): void {
   const app = document.getElementById('app');
   if (!app || !state.settings || !state.user) return;
 
+  const prevShell = app.querySelector('.app-shell') as HTMLElement | null;
+  const sameModule = prevShell?.getAttribute('data-active-module') === state.activeModule;
+  const prevWindowScrollY = sameModule ? window.scrollY : 0;
+  const prevWindowScrollX = sameModule ? window.scrollX : 0;
+  const prevWs = document.getElementById('main-workspace-content');
+  const prevWsScrollTop = sameModule && prevWs ? prevWs.scrollTop : 0;
+  const prevConvList = document.getElementById('inbox-conversations-list');
+  const prevConvScrollTop = sameModule && prevConvList ? prevConvList.scrollTop : 0;
+
   const s = state.settings;
   const u = state.user;
   const isDark = getCurrentResolvedScheme() === 'dark';
@@ -525,100 +732,219 @@ function renderMainWorkspace(): void {
 
       <!-- SIDEBAR IZQUIERDO MODERNO -->
       <aside class="app-sidebar ${state.mobileSidebarOpen ? 'open' : ''}" id="app-sidebar">
-        <div>
+        <div class="sidebar-top-group">
           <div class="sidebar-brand">
-            <img src="${logoSrc}" alt="Logo" class="sidebar-brand-logo" />
-            <div class="sidebar-brand-text">
-              <h2 title="${s.commercial_name}">${s.commercial_name}</h2>
-              <span title="RUC: ${s.ruc} • Moneda: ${s.currency}">RUC ${s.ruc} • ${s.currency}</span>
-            </div>
+            <button type="button" class="sidebar-brand-trigger" id="btn-open-account-offcanvas" title="Ver plan actual y almacenamiento de la cuenta">
+              <img src="${logoSrc}" alt="Logo" class="sidebar-brand-logo" />
+              <div class="sidebar-brand-text">
+                <h2 title="${s.commercial_name}">${s.commercial_name}</h2>
+                <span title="RUC: ${s.ruc} • Moneda: ${s.currency}">RUC ${s.ruc} • ${s.currency}</span>
+              </div>
+            </button>
+            <button type="button" class="sidebar-collapse-btn" id="btn-sidebar-collapse" title="Contraer o expandir menú" aria-label="Contraer o expandir menú">
+              ${svgIcon('layout', 15)}
+            </button>
           </div>
 
-          <nav class="sidebar-nav" aria-label="Navegación Principal del Sistema">
-            <span class="sidebar-section-label">Módulos del Sistema</span>
+          ${
+            localStorage.getItem('nexus_crm_god_admin_token')
+              ? `<button type="button" class="btn btn-primary btn-sm" id="btn-exit-impersonation" style="width:100%;margin-bottom:0.55rem;border-radius:14px;font-size:0.76rem;">
+                  ${svgIcon('shield', 14)}
+                  <span>Volver a Modo Dios</span>
+                 </button>`
+              : ''
+          }
 
+          <nav class="sidebar-nav" aria-label="Navegación Principal del Sistema">
             <button type="button" class="sidebar-nav-item ${state.activeModule === 'mensajes' ? 'active' : ''} js-nav-module" data-module="mensajes">
               <span class="sidebar-nav-item-left">
-                ${svgIcon('messageSquare', 18)}
+                ${svgIcon('messageSquare', 17)}
                 <span>Bandeja de Mensajes</span>
               </span>
               ${
                 totalUnread > 0
-                  ? `<span style="font-size:0.7rem;font-weight:700;padding:0.1rem 0.5rem;border-radius:99px;background:var(--btn-bg);color:var(--btn-text);">
-                      ${totalUnread}
-                    </span>`
-                  : `<span style="font-size:0.68rem;opacity:0.75;padding:0.1rem 0.45rem;border-radius:99px;background:var(--surface-subtle);">WA•FB•IG•TT</span>`
+                  ? `<span class="sidebar-nav-count">${totalUnread}</span>`
+                  : `<span class="sidebar-nav-meta">WA•FB•IG•TT</span>`
               }
             </button>
 
+            ${
+              hasModulePermission('chatbot', 'can_view')
+                ? `<button type="button" class="sidebar-nav-item ${state.activeModule === 'chatbot' ? 'active' : ''} js-nav-module" data-module="chatbot">
+                    <span class="sidebar-nav-item-left">
+                      ${svgIcon('bot', 17)}
+                      <span>Chatbot Builder</span>
+                    </span>
+                    <span class="sidebar-nav-meta">BOT</span>
+                  </button>`
+                : ''
+            }
+
+            ${
+              hasModulePermission('crm', 'can_view')
+                ? `<button type="button" class="sidebar-nav-item ${state.activeModule === 'crm' ? 'active' : ''} js-nav-module" data-module="crm">
+                    <span class="sidebar-nav-item-left">
+                      ${svgIcon('kanban', 17)}
+                      <span>CRM y Pipeline</span>
+                    </span>
+                    <span class="sidebar-nav-meta">CRM</span>
+                  </button>`
+                : ''
+            }
+
+            ${
+              hasModulePermission('tickets', 'can_view')
+                ? `<button type="button" class="sidebar-nav-item ${state.activeModule === 'tickets' ? 'active' : ''} js-nav-module" data-module="tickets">
+                    <span class="sidebar-nav-item-left">
+                      ${svgIcon('ticket', 17)}
+                      <span>Helpdesk Tickets</span>
+                    </span>
+                    <span class="sidebar-nav-meta">SLA</span>
+                  </button>`
+                : ''
+            }
+
+            ${
+              hasModulePermission('encuestas', 'can_view')
+                ? `<button type="button" class="sidebar-nav-item ${state.activeModule === 'encuestas' ? 'active' : ''} js-nav-module" data-module="encuestas">
+                    <span class="sidebar-nav-item-left">
+                      ${svgIcon('barChart', 17)}
+                      <span>Encuestas</span>
+                    </span>
+                    <span class="sidebar-nav-meta">NPS</span>
+                  </button>`
+                : ''
+            }
+
             <button type="button" class="sidebar-nav-item ${state.activeModule === 'configuracion' ? 'active' : ''} js-nav-module" data-module="configuracion">
               <span class="sidebar-nav-item-left">
-                ${svgIcon('settings', 18)}
+                ${svgIcon('settings', 17)}
                 <span>Configuración</span>
               </span>
-              <span style="font-size:0.68rem;opacity:0.75;padding:0.1rem 0.45rem;border-radius:99px;background:var(--surface-subtle);">
-                4 Pestañas
-              </span>
+              <span class="sidebar-nav-meta">6</span>
             </button>
 
-            <div style="margin-top:1rem;padding:0.75rem;border-radius:0.75rem;background:var(--surface-subtle);border:1px dashed var(--widget-border);">
-              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.35rem;">
-                <strong style="font-size:0.76rem;color:var(--text-primary);display:inline-flex;align-items:center;gap:0.35rem;">
-                  ${svgIcon('smartphone', 14)}
-                  <span>Estado PWA</span>
-                </strong>
-                <span class="badge" style="font-size:0.68rem;padding:0.1rem 0.45rem;">Activa</span>
-              </div>
-              <p style="font-size:0.73rem;color:var(--text-muted);line-height:1.4;">
-                Manifiesto dinámico, Service Worker y reglas globales sincronizadas.
-              </p>
-              <button type="button" id="pwa-install-btn" class="btn btn-primary btn-sm" style="width:100%;margin-top:0.5rem;display:${
-                state.deferredPwaPrompt ? 'inline-flex' : 'none'
-              };">
-                ${svgIcon('smartphone', 14)}
-                <span>Instalar App PWA</span>
-              </button>
-            </div>
+            ${
+              isSuperAdminUser()
+                ? `<button type="button" class="sidebar-nav-item ${state.activeModule === 'modo-dios' ? 'active' : ''} js-nav-module" data-module="modo-dios">
+                    <span class="sidebar-nav-item-left">
+                      ${svgIcon('shield', 17)}
+                      <span>Modo Dios</span>
+                    </span>
+                    <span class="sidebar-nav-meta">PRO</span>
+                  </button>`
+                : ''
+            }
           </nav>
         </div>
 
-        <!-- CARD INFERIOR DEL SIDEBAR: FOTO, NOMBRE, SWITCHER MODO OSCURO/CLARO Y CERRAR SESIÓN -->
-        <div class="sidebar-user-card">
-          <div class="sidebar-user-info">
-            <label for="quick-avatar-upload" title="Clic para cambiar foto de perfil" style="display:inline-flex;position:relative;cursor:pointer;">
-              <img src="${u.avatar_url}" alt="${u.full_name}" class="sidebar-user-avatar" />
-              <input type="file" id="quick-avatar-upload" accept="image/*" style="display:none;" />
-            </label>
-            <div class="sidebar-user-meta">
-              <strong title="${u.full_name}">${u.full_name}</strong>
-              <span title="${u.role?.name || 'Rol'}">${u.role?.name || 'Administrador'}</span>
+        <div class="sidebar-bottom-group">
+          <!-- CARD INFERIOR DEL SIDEBAR: FOTO, NOMBRE, SWITCHER MODO OSCURO/CLARO Y CERRAR SESIÓN -->
+          <div class="sidebar-user-card">
+            <div class="sidebar-user-info">
+              <label for="quick-avatar-upload" title="Clic para cambiar foto de perfil" style="display:inline-flex;position:relative;cursor:pointer;">
+                <img src="${u.avatar_url}" alt="${u.full_name}" class="sidebar-user-avatar" />
+                <input type="file" id="quick-avatar-upload" accept="image/*" style="display:none;" />
+              </label>
+              <div class="sidebar-user-meta">
+                <strong title="${u.full_name}">${u.full_name}</strong>
+                <span title="${u.role?.name || 'Rol'}">${u.role?.name || 'Administrador'}</span>
+              </div>
             </div>
-          </div>
 
-          <div class="sidebar-user-actions">
-            <button type="button" class="theme-Mode-switcher-btn" id="sidebar-theme-switcher" title="Cambiar entre Modo Claro y Modo Oscuro">
-              ${isDark ? svgIcon('sun', 15) : svgIcon('moon', 15)}
-              <span>${isDark ? 'Modo Claro' : 'Modo Oscuro'}</span>
-            </button>
-            <button type="button" class="logout-btn" id="sidebar-logout-btn" title="Cerrar sesión de forma segura">
-              ${svgIcon('logOut', 14)}
-              <span>Salir</span>
-            </button>
+            <div class="sidebar-user-actions">
+              <button type="button" class="theme-Mode-switcher-btn" id="sidebar-theme-switcher" title="Cambiar entre Modo Claro y Modo Oscuro">
+                ${isDark ? svgIcon('sun', 14) : svgIcon('moon', 14)}
+                <span>${isDark ? 'Modo Claro' : 'Modo Oscuro'}</span>
+              </button>
+              <button type="button" class="logout-btn" id="sidebar-logout-btn" title="Cerrar sesión de forma segura">
+                ${svgIcon('logOut', 14)}
+                <span>Salir</span>
+              </button>
+            </div>
           </div>
         </div>
       </aside>
 
       <!-- ÁREA DE TRABAJO LIMPIA (SIN CABECERA ARRIBA) -->
       <main class="app-workspace" id="main-workspace-content">
-        ${
-          state.activeModule === 'mensajes'
-            ? renderOmnichannelInboxModuleHtml(
-                state.omnichannel,
-                s.currency,
-                hasModulePermission('mensajes', 'can_create')
-              )
-            : renderConfigurationModuleHtml()
-        }
+        ${(() => {
+          const exp = computePlanExpiryState(s.plan_status, s.plan_renewal_date);
+          const renewUrl = buildPlanRenewalWhatsAppUrl(
+            s.commercial_name,
+            s.ruc,
+            s.plan_name || 'Plan CRM'
+          );
+          const isSuper = isSuperAdminUser();
+          const isBlockedByExpiry = exp.isExpired && state.activeModule !== 'modo-dios';
+
+          if (isBlockedByExpiry) {
+            return `
+              <div class="plan-suspended-overlay">
+                <div class="plan-suspended-card">
+                  <div class="plan-suspended-icon">${svgIcon('alertTriangle', 28)}</div>
+                  <h2>${exp.isSuspended ? 'Cuenta Suspendida por Falta de Renovación' : 'Plan No Renovado — Acceso Bloqueado'}</h2>
+                  <p class="text-muted">
+                    El plan <strong>${s.plan_name || 'CRM'}</strong> de <strong>${s.commercial_name}</strong> no se ha renovado${s.plan_renewal_date ? ` (venció el <strong>${formatShortDate(s.plan_renewal_date)}</strong>)` : ''}.
+                    Mientras el plan no esté renovado no es posible utilizar la Bandeja de Mensajes ni los módulos del sistema.
+                  </p>
+                  <a href="${renewUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-primary" style="width:100%;border-radius:16px;">
+                    ${svgIcon('whatsapp', 16)}
+                    <span>Renovar Plan por WhatsApp (998 289 752)</span>
+                  </a>
+                  ${
+                    isSuper
+                      ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-blocked-open-godmode" style="width:100%;border-radius:14px;">
+                          ${svgIcon('shield', 15)}
+                          <span>Ir a Modo Dios para Renovar / Reactivar</span>
+                         </button>`
+                      : ''
+                  }
+                </div>
+              </div>
+            `;
+          }
+
+          const bannerHtml = exp.isExpired
+            ? `
+            <div class="plan-expired-banner">
+              <div style="display:flex;align-items:center;gap:0.65rem;min-width:0;">
+                <span class="plan-expired-banner-icon">${svgIcon('alertTriangle', 16)}</span>
+                <span style="font-size:0.82rem;">
+                  <strong>Plan no renovado:</strong> Los módulos del sistema están bloqueados hasta que actualices la fecha de vencimiento o reactives el plan aquí en Modo Dios.
+                </span>
+              </div>
+            </div>
+          `
+            : '';
+
+          return (
+            bannerHtml +
+            (state.activeModule === 'mensajes'
+              ? renderOmnichannelInboxModuleHtml(
+                  state.omnichannel,
+                  s.currency,
+                  hasModulePermission('mensajes', 'can_create'),
+                  state.user?.id
+                )
+              : state.activeModule === 'chatbot'
+              ? renderBotBuilderModuleHtml(
+                  state.botBuilder,
+                  state.users,
+                  state.omnichannel.tags,
+                  hasModulePermission('chatbot', 'can_edit')
+                )
+              : state.activeModule === 'crm'
+              ? renderCrmModuleHtml(state.crm, s.currency, hasModulePermission('crm', 'can_edit'))
+              : state.activeModule === 'tickets'
+              ? renderTicketsModuleHtml(state.tickets, hasModulePermission('tickets', 'can_edit'))
+              : state.activeModule === 'encuestas'
+              ? renderSurveysModuleHtml(state.surveys, hasModulePermission('encuestas', 'can_edit'))
+              : state.activeModule === 'modo-dios'
+              ? renderGodModeModuleHtml(state.godMode)
+              : renderConfigurationModuleHtml())
+          );
+        })()}
       </main>
 
       <!-- NAVBAR INFERIOR MÓVIL TIPO APP (Oculto completamente en bandeja de mensajes por requerimiento) -->
@@ -659,39 +985,30 @@ function renderMainWorkspace(): void {
 
   bindWorkspaceEvents();
   bindGlobalTableCardToggles(app);
+
+  if (sameModule) {
+    if (prevWindowScrollY > 0 || prevWindowScrollX > 0) {
+      window.scrollTo({ top: prevWindowScrollY, left: prevWindowScrollX, behavior: 'instant' as ScrollBehavior });
+    }
+    const nextWs = document.getElementById('main-workspace-content');
+    if (nextWs && prevWsScrollTop > 0) {
+      nextWs.scrollTop = prevWsScrollTop;
+    }
+    const nextConvList = document.getElementById('inbox-conversations-list');
+    if (nextConvList && prevConvScrollTop > 0) {
+      nextConvList.scrollTop = prevConvScrollTop;
+    }
+  }
 }
 
 // ============================================================================
 // MÓDULO CONFIGURACIÓN (CON SUS 4 PESTAÑAS INTERNAS INCLUYENDO CONEXIONES)
 // ============================================================================
 function renderConfigurationModuleHtml(): string {
-  const s = state.settings!;
   const canEdit = hasModulePermission('configuracion', 'can_edit');
 
   return `
-    <section class="module-intro">
-      <div>
-        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem;margin-bottom:0.35rem;">
-          <span class="badge">
-            ${svgIcon('settings', 13)}
-            <span>Módulo Configuración</span>
-          </span>
-          <span style="font-size:0.78rem;color:var(--text-muted);">Moneda Regla Global: <strong>${s.currency} (${CURRENCY_CATALOG[s.currency]?.symbol || s.currency})</strong></span>
-        </div>
-        <h1>Configuración, Personalización y Conexiones</h1>
-        <p>Administre los datos fiscales de la empresa, el motor de diseño global (Fondos Claro/Oscuro, Tablas, Toasts, Modales, PWA), los roles con micro-permisos y las conexiones omnicanal.</p>
-      </div>
-      ${
-        !canEdit
-          ? `<span class="badge" style="background:rgba(245,158,11,0.15);color:#f59e0b;border-color:rgba(245,158,11,0.3);">
-              ${svgIcon('lock', 13)}
-              <span>Modo Solo Lectura según su Rol</span>
-            </span>`
-          : ''
-      }
-    </section>
-
-    <!-- Navegación de las 4 Pestañas Internas (Con Iconos Vectoriales SVG) -->
+    <!-- Navegación de las 5 Pestañas Internas (Con Iconos Vectoriales SVG) -->
     <div class="tabs-bar" role="tablist" aria-label="Pestañas del módulo Configuración">
       <button type="button" role="tab" aria-selected="${state.activeConfigTab === 'global'}"
         class="tab-btn ${state.activeConfigTab === 'global' ? 'active' : ''} js-switch-config-tab" data-tab="global">
@@ -711,7 +1028,18 @@ function renderConfigurationModuleHtml(): string {
       <button type="button" role="tab" aria-selected="${state.activeConfigTab === 'connections'}"
         class="tab-btn ${state.activeConfigTab === 'connections' ? 'active' : ''} js-switch-config-tab" data-tab="connections">
         ${svgIcon('link', 16)}
-        <span>4. Conexiones Omnicanal</span>
+        <span>4. Conexiones</span>
+      </button>
+      <button type="button" role="tab" aria-selected="${state.activeConfigTab === 'chat-theme'}"
+        class="tab-btn ${state.activeConfigTab === 'chat-theme' ? 'active' : ''} js-switch-config-tab" data-tab="chat-theme">
+        ${svgIcon('messageSquare', 16)}
+        <span>5. Tema de Chat</span>
+      </button>
+      <button type="button" role="tab" aria-selected="${state.activeConfigTab === 'updates'}"
+        class="tab-btn ${state.activeConfigTab === 'updates' ? 'active' : ''} js-switch-config-tab" data-tab="updates">
+        ${svgIcon('refresh', 16)}
+        <span>6. Actualización</span>
+        ${state.updateStatus?.hasUpdate ? `<span class="badge badge-warning" style="margin-left:0.2rem;padding:0.08rem 0.4rem;font-size:0.65rem;">Nueva</span>` : ''}
       </button>
     </div>
 
@@ -724,8 +1052,238 @@ function renderConfigurationModuleHtml(): string {
           ? renderTabPersonalization()
           : state.activeConfigTab === 'roles-users'
           ? renderTabRolesAndUsers()
+          : state.activeConfigTab === 'chat-theme'
+          ? renderTabChatTheme()
+          : state.activeConfigTab === 'updates'
+          ? renderTabSystemUpdates()
           : renderTabConnectionsHtml(state.omnichannel.connections, canEdit)
       }
+    </div>
+  `;
+}
+
+// ============================================================================
+// PESTAÑA 6: ACTUALIZACIÓN DEL SISTEMA Y VINCULACIÓN POR LLAVE API
+// ============================================================================
+function renderTabSystemUpdates(): string {
+  const u = state.updateStatus;
+  const cur = u?.currentVersion || '1.0.0';
+  const latest = u?.latestVersion || cur;
+  const hasUpdate = Boolean(u?.hasUpdate);
+  const paired = Boolean(u?.paired);
+  const connected = Boolean(u?.agent?.connected);
+  const canEdit = hasModulePermission('configuracion', 'can_edit');
+
+  return `
+    <div style="display:flex;flex-direction:column;gap:1.15rem;">
+      <!-- Card Principal de Estado de Actualización (Material Design 3) -->
+      <div class="crm-widget" style="padding:1.5rem;border-radius:var(--radius-xl);border:1.5px solid ${hasUpdate ? 'rgba(245, 158, 11, 0.45)' : 'rgba(16, 185, 129, 0.35)'};background:linear-gradient(135deg, ${hasUpdate ? 'color-mix(in srgb, #f59e0b 10%, var(--widget-bg))' : 'color-mix(in srgb, #10b981 10%, var(--widget-bg))'}, var(--widget-bg));">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:1rem;">
+            <div style="width:56px;height:56px;border-radius:20px;background:${hasUpdate ? 'rgba(245, 158, 11, 0.16)' : 'rgba(16, 185, 129, 0.16)'};color:${hasUpdate ? '#f59e0b' : '#10b981'};display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+              ${hasUpdate ? svgIcon('sparkles', 26) : svgIcon('check', 28)}
+            </div>
+            <div>
+              <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+                <h3 style="margin:0;font-size:1.15rem;font-weight:800;letter-spacing:-0.02em;">
+                  ${hasUpdate ? `Nueva actualización disponible (v${latest})` : 'Tu sistema está actualizado'}
+                </h3>
+                <span class="badge ${hasUpdate ? 'badge-warning' : 'badge-success'}">
+                  ${hasUpdate ? 'Actualización pendiente' : 'Al día'}
+                </span>
+              </div>
+              <p class="text-muted" style="margin:0.25rem 0 0;font-size:0.84rem;">
+                ${
+                  hasUpdate
+                    ? u?.releaseNotes || 'Hay mejoras de rendimiento, seguridad y nuevas funciones listas para instalar.'
+                    : 'Cuentas con la última versión estable instalada y todas las reglas de seguridad activas.'
+                }
+              </p>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary" id="btn-check-system-updates" style="border-radius:999px;">
+              ${svgIcon('refresh', 15)}
+              <span>Buscar actualizaciones</span>
+            </button>
+            ${
+              isSuperAdminUser() && !u?.github?.repoEmpty
+                ? `<button type="button" class="btn btn-primary" id="btn-apply-github-update" style="border-radius:999px;">
+                    ${svgIcon('download', 15)}
+                    <span>${hasUpdate ? 'Actualizar desde GitHub' : 'Reinstalar / Sincronizar GitHub'}</span>
+                  </button>`
+                : ''
+            }
+          </div>
+        </div>
+
+        <div class="m3-field-grid-4" style="margin-top:1.15rem;">
+          <div class="account-m3-card" style="padding:0.85rem 1rem;">
+            <span class="text-muted" style="font-size:0.72rem;font-weight:700;text-transform:uppercase;">Versión actual</span>
+            <strong style="display:block;font-size:1.05rem;margin-top:0.2rem;">v${cur}${u?.github?.localCommit ? ` <small class="text-muted">(${u.github.localCommit})</small>` : ''}</strong>
+          </div>
+          <div class="account-m3-card" style="padding:0.85rem 1rem;">
+            <span class="text-muted" style="font-size:0.72rem;font-weight:700;text-transform:uppercase;">Última en GitHub</span>
+            <strong style="display:block;font-size:1.05rem;margin-top:0.2rem;color:${hasUpdate ? '#f59e0b' : '#10b981'};">${u?.github?.repoEmpty ? 'Pendiente 1er push' : `v${latest}${u?.github?.remoteCommit ? ` (${u.github.remoteCommit})` : ''}`}</strong>
+          </div>
+          <div class="account-m3-card" style="padding:0.85rem 1rem;">
+            <span class="text-muted" style="font-size:0.72rem;font-weight:700;text-transform:uppercase;">Repositorio GitHub</span>
+            <a href="${u?.github?.repoUrl || 'https://github.com/gustavoturbo62-cmyk/CRM-NEXUS'}" target="_blank" rel="noopener" style="display:block;font-size:0.86rem;font-weight:700;margin-top:0.25rem;color:var(--widget-accent);text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+              ${u?.github?.repo || 'gustavoturbo62-cmyk/CRM-NEXUS'} (${u?.github?.branch || 'main'})
+            </a>
+          </div>
+          <div class="account-m3-card" style="padding:0.85rem 1rem;">
+            <span class="text-muted" style="font-size:0.72rem;font-weight:700;text-transform:uppercase;">Protección de Datos</span>
+            <strong style="display:block;font-size:0.86rem;margin-top:0.25rem;color:#10b981;">Backup previo + BD intacta</strong>
+          </div>
+        </div>
+      </div>
+
+      <!-- Card de Conexión Rápida por Llave API con el Panel Maestro (Sin tocar .env) -->
+      <div class="crm-widget" style="padding:1.4rem;border-radius:var(--radius-xl);display:flex;flex-direction:column;gap:0.95rem;">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.75rem;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:0.75rem;">
+            <div style="width:44px;height:44px;border-radius:15px;background:color-mix(in srgb, var(--widget-accent) 14%, transparent);color:var(--widget-accent);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+              ${svgIcon('link', 20)}
+            </div>
+            <div>
+              <h3 style="margin:0;font-size:1rem;font-weight:700;">Conexión en Tiempo Real con Panel Maestro (Llave API)</h3>
+              <p class="text-muted" style="margin:0.15rem 0 0;font-size:0.8rem;">
+                Pega la <strong>Llave de Vinculación (NCRM-...)</strong> generada en tu Panel Maestro para conectar este CRM al instante, sin editar archivos <code>.env</code> ni reiniciar.
+              </p>
+            </div>
+          </div>
+          <span class="badge ${connected ? 'badge-success' : paired ? 'badge-warning' : 'badge-neutral'}">
+            ${connected ? 'Conectado en tiempo real' : paired ? 'Vinculado (esperando respuesta)' : 'Sin vincular'}
+          </span>
+        </div>
+
+        ${
+          paired
+            ? `<div class="account-m3-card" style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+                <div style="font-size:0.82rem;">
+                  <div><strong>Panel conectado:</strong> ${u?.masterUrl || 'Configurado'}</div>
+                  <div class="text-muted" style="font-size:0.75rem;margin-top:0.15rem;">
+                    ${
+                      u?.agent?.lastHeartbeatAt
+                        ? `Última sincronización: ${new Date(u.agent.lastHeartbeatAt).toLocaleTimeString()}`
+                        : u?.agent?.lastError
+                        ? `Último aviso: ${u.agent.lastError}`
+                        : 'Sincronizando telemetría en vivo...'
+                    }
+                  </div>
+                </div>
+                <button type="button" class="btn btn-outline-danger btn-sm" id="btn-unpair-master-key" ${!canEdit ? 'disabled' : ''}>
+                  Desvincular
+                </button>
+              </div>`
+            : ''
+        }
+
+        <div style="display:flex;gap:0.65rem;align-items:flex-end;flex-wrap:wrap;">
+          <div style="flex:1;min-width:260px;">
+            <label class="form-label" for="input-master-pairing-key">Llave de Vinculación Rápida (API Key)</label>
+            <input type="text" id="input-master-pairing-key" class="form-control" placeholder="Pega aquí la llave NCRM-eyJ1Ijo... copiada de tu Panel Maestro" ${!canEdit ? 'disabled' : ''} />
+          </div>
+          <button type="button" class="btn btn-primary" id="btn-pair-master-key" style="height:42px;border-radius:14px;" ${!canEdit ? 'disabled' : ''}>
+            ${svgIcon('zap', 15)}
+            <span>Vincular Ahora</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// ============================================================================
+// PESTAÑA 5: TEMA DE CHAT (ESTILO iOS, MATERIAL 3 EXPRESSIVE, WHATSAPP)
+// ============================================================================
+function renderTabChatTheme(): string {
+  const s = state.settings!;
+  const currentTheme = s.chat_theme || 'material3';
+  const canEdit = hasModulePermission('configuracion', 'can_edit');
+
+  const themes = [
+    {
+      id: 'ios',
+      name: 'Estilo iOS (iMessage)',
+      desc: 'Burbujas azul Apple (#007AFF), cabecera translúcida con desenfoque y compositor tipo píldora iPhone.',
+      badge: 'Apple iOS',
+      previewBg: 'var(--widget-bg)',
+      inBubbleBg: 'light-dark(#e9e9eb, #262629)',
+      inBubbleText: 'light-dark(#111827, #f3f4f6)',
+      outBubbleBg: '#007aff',
+      outBubbleText: '#ffffff',
+    },
+    {
+      id: 'material3',
+      name: 'Material 3 Expressive',
+      desc: 'Tarjetas flotantes tonales, física spring, esquinas expresivas y armonía total con tu paleta global.',
+      badge: 'Predeterminado',
+      previewBg: 'var(--widget-bg)',
+      inBubbleBg: 'var(--surface-subtle)',
+      inBubbleText: 'var(--text-primary)',
+      outBubbleBg: 'var(--btn-bg)',
+      outBubbleText: 'var(--btn-text)',
+    },
+    {
+      id: 'whatsapp',
+      name: 'Estilo WhatsApp Moderno',
+      desc: 'Fondo clásico cálido/oscuro con patrón sutil, burbujas menta (#D9FDD3 / #005C4B) y lectura cómoda.',
+      badge: 'Clásico WA',
+      previewBg: 'light-dark(#efeae2, #0b141a)',
+      inBubbleBg: 'light-dark(#ffffff, #202c33)',
+      inBubbleText: 'light-dark(#111b21, #e9edef)',
+      outBubbleBg: 'light-dark(#d9fdd3, #005c4b)',
+      outBubbleText: 'light-dark(#111b21, #e9edef)',
+    },
+  ] as const;
+
+  return `
+    <div class="crm-widget">
+      <div style="margin-bottom:1.15rem;">
+        <h3 style="font-size:1.1rem;display:flex;align-items:center;gap:0.5rem;margin:0 0 0.25rem;">
+          ${svgIcon('messageSquare', 18)}
+          <span>Estilo Visual de la Bandeja de Chat</span>
+        </h3>
+        <p style="font-size:0.82rem;color:var(--text-muted);margin:0;">
+          Elige cómo se verán las burbujas, el fondo del hilo y el compositor en la Bandeja de Mensajes. Se aplica al instante.
+        </p>
+      </div>
+
+      <div class="m3-chat-themes-grid">
+        ${themes
+          .map(
+            (t) => `
+          <button
+            type="button"
+            class="m3-chat-theme-card ${currentTheme === t.id ? 'active' : ''} js-pick-chat-theme"
+            data-chat-theme="${t.id}"
+            ${canEdit ? '' : 'disabled'}
+          >
+            <div class="m3-theme-preview-box" style="background:${t.previewBg};">
+              <div class="m3-theme-preview-bubble in" style="background:${t.inBubbleBg};color:${t.inBubbleText};">
+                Hola, ¿tienen stock?
+              </div>
+              <div class="m3-theme-preview-bubble out" style="background:${t.outBubbleBg};color:${t.outBubbleText};">
+                ¡Sí! Te envío el catálogo ahora.
+              </div>
+            </div>
+            <div class="m3-theme-card-meta">
+              <div class="m3-theme-card-top">
+                <strong>${t.name}</strong>
+                <span class="m3-theme-badge ${currentTheme === t.id ? 'is-active' : ''}">
+                  ${currentTheme === t.id ? 'Activo' : t.badge}
+                </span>
+              </div>
+              <p>${t.desc}</p>
+            </div>
+          </button>
+        `
+          )
+          .join('')}
+      </div>
     </div>
   `;
 }
@@ -1124,34 +1682,40 @@ function renderTabPersonalization(): string {
               <span>Identidad Visual y Archivos PWA (Favicon y Logo Instalable)</span>
             </h3>
             <p style="font-size:0.82rem;color:var(--text-muted);">
-              Suba el Favicon del navegador y el Logo oficial de la aplicación PWA. El manifiesto <code>/manifest.webmanifest</code> se actualiza en caliente.
+              Suba el Favicon del navegador y el Logo oficial de la aplicación PWA.
             </p>
           </div>
-          <a href="/manifest.webmanifest" target="_blank" class="btn btn-secondary btn-sm">
-            ${svgIcon('externalLink', 14)}
-            <span>Ver Manifiesto PWA en Vivo</span>
-          </a>
         </div>
 
         <div class="config-grid-2">
-          <div class="pwa-file-upload-card" style="display:flex;align-items:center;gap:0.85rem;padding:0.95rem;border-radius:0.85rem;background:var(--surface-subtle);border:1px solid var(--widget-border);">
-            <img id="preview-favicon-img" src="${s.favicon_url || '/default-icon.svg'}" alt="Favicon"
-              style="width:48px;height:48px;border-radius:10px;object-fit:contain;background:var(--widget-bg);padding:4px;border:1px solid var(--widget-border);flex-shrink:0;" />
-            <div style="flex:1;min-width:0;">
-              <strong style="display:block;font-size:0.88rem;">Favicon del Sistema</strong>
-              <span style="display:block;font-size:0.74rem;color:var(--text-muted);margin-bottom:0.4rem;">SVG, PNG o ICO (64x64px).</span>
-              <input type="file" id="upload-favicon-input" accept="image/*" class="form-control" style="padding:0.35rem;font-size:0.78rem;" ${disabledAttr} />
+          <div class="m3-pwa-upload-card">
+            <div class="m3-pwa-preview-tile">
+              <img id="preview-favicon-img" src="${s.favicon_url || '/default-icon.svg'}" alt="Favicon" />
             </div>
+            <div class="m3-pwa-upload-info">
+              <strong>Favicon del Sistema</strong>
+              <span>SVG, PNG o ICO · 64×64px</span>
+            </div>
+            <label for="upload-favicon-input" class="m3-pwa-upload-btn ${disabledAttr ? 'disabled' : ''}">
+              ${svgIcon('uploadCloud', 15)}
+              <span>Subir</span>
+              <input type="file" id="upload-favicon-input" accept="image/*" style="display:none;" ${disabledAttr} />
+            </label>
           </div>
 
-          <div class="pwa-file-upload-card" style="display:flex;align-items:center;gap:0.85rem;padding:0.95rem;border-radius:0.85rem;background:var(--surface-subtle);border:1px solid var(--widget-border);">
-            <img id="preview-pwa-logo-img" src="${s.pwa_logo_url || '/default-icon.svg'}" alt="Logo PWA"
-              style="width:56px;height:56px;border-radius:12px;object-fit:cover;background:var(--widget-bg);border:1px solid var(--widget-border);flex-shrink:0;" />
-            <div style="flex:1;min-width:0;">
-              <strong style="display:block;font-size:0.88rem;">Logo de Aplicación PWA (192px / 512px)</strong>
-              <span style="display:block;font-size:0.74rem;color:var(--text-muted);margin-bottom:0.4rem;">Usado al instalar la app en móvil y en Sidebar.</span>
-              <input type="file" id="upload-pwa-logo-input" accept="image/*" class="form-control" style="padding:0.35rem;font-size:0.78rem;" ${disabledAttr} />
+          <div class="m3-pwa-upload-card">
+            <div class="m3-pwa-preview-tile is-logo">
+              <img id="preview-pwa-logo-img" src="${s.pwa_logo_url || '/default-icon.svg'}" alt="Logo PWA" />
             </div>
+            <div class="m3-pwa-upload-info">
+              <strong>Logo de Aplicación PWA</strong>
+              <span>192px / 512px · App y Sidebar</span>
+            </div>
+            <label for="upload-pwa-logo-input" class="m3-pwa-upload-btn ${disabledAttr ? 'disabled' : ''}">
+              ${svgIcon('uploadCloud', 15)}
+              <span>Subir</span>
+              <input type="file" id="upload-pwa-logo-input" accept="image/*" style="display:none;" ${disabledAttr} />
+            </label>
           </div>
         </div>
       </div>
@@ -1376,6 +1940,171 @@ function renderTabPersonalization(): string {
         </div>
       </div>
 
+      <!-- 5.5 ESTILO GLOBAL DE CALENDARIO Y FECHAS (4 ESTILOS MATERIAL DESIGN 3) -->
+      <div class="crm-widget">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:1rem;">
+          <div>
+            <h3 style="font-size:1.08rem;display:flex;align-items:center;gap:0.5rem;">
+              ${svgIcon('calendar', 18)}
+              <span>Calendario y Selector de Fechas Global (Material Design 3)</span>
+            </h3>
+            <p style="font-size:0.82rem;color:var(--text-muted);">
+              Se aplica automáticamente a todos los campos de fecha del sistema (Modo Dios, vencimientos, filtros y formularios).
+            </p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-test-datepicker">
+            ${svgIcon('calendar', 15)}
+            <span>Probar Calendario en Vivo</span>
+          </button>
+        </div>
+
+        <div class="m3-field-grid-4">
+          ${[
+            {
+              id: 'm3-expressive',
+              title: 'Material 3 Expressive',
+              desc: 'Cabecera tonal suave, bordes 28px y días circulares',
+            },
+            {
+              id: 'm3-filled',
+              title: 'Material 3 Cabecera Sólida',
+              desc: 'Cabecera en color de marca con contraste máximo',
+            },
+            {
+              id: 'glass-ios',
+              title: 'Cristal Moderno (Glass)',
+              desc: 'Superficie translúcida con desenfoque y píldoras suaves',
+            },
+            {
+              id: 'compact-minimal',
+              title: 'Corporativo Minimalista',
+              desc: 'Diseño compacto, bordes limpios y celdas cuadradas',
+            },
+          ]
+            .map(
+              (dp) => `
+              <button type="button" class="option-card js-pick-option ${(s.datepicker_style || 'm3-expressive') === dp.id ? 'selected' : ''}"
+                data-field="datepicker_style" data-value="${dp.id}">
+                <strong>${dp.title}</strong>
+                <span>${dp.desc}</span>
+              </button>
+            `
+            )
+            .join('')}
+        </div>
+      </div>
+
+      <!-- 5.6 ESTILO GLOBAL DE DESPLEGABLES (4 ESTILOS MATERIAL DESIGN 3) -->
+      <div class="crm-widget">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:1rem;">
+          <div>
+            <h3 style="font-size:1.08rem;display:flex;align-items:center;gap:0.5rem;">
+              ${svgIcon('chevronDown', 18)}
+              <span>Desplegables y Selectores Globales (Material Design 3)</span>
+            </h3>
+            <p style="font-size:0.82rem;color:var(--text-muted);">
+              Reemplaza el menú nativo del navegador en todos los campos desplegables del CRM por un popover moderno con búsqueda automática.
+            </p>
+          </div>
+          <div style="min-width:220px;">
+            <select id="preview-global-select-demo" class="form-control" aria-label="Probar desplegable en vivo">
+              <option value="demo1">Probar desplegable en vivo</option>
+              <option value="demo2">Opción Material Design 3</option>
+              <option value="demo3">WhatsApp Omnicanal</option>
+              <option value="demo4">Plan Empresarial</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="m3-field-grid-4">
+          ${[
+            {
+              id: 'm3-outlined',
+              title: 'Material 3 Outlined',
+              desc: 'Borde limpio, popover 20px y selección en píldora',
+            },
+            {
+              id: 'm3-filled',
+              title: 'Material 3 Tonal Relleno',
+              desc: 'Campo tonal suave y opción activa rellena en marca',
+            },
+            {
+              id: 'glass-ios',
+              title: 'Cristal Moderno (Glass)',
+              desc: 'Menú flotante translúcido con desenfoque vítreo',
+            },
+            {
+              id: 'compact-minimal',
+              title: 'Corporativo Minimalista',
+              desc: 'Lista compacta con indicador lateral de acento',
+            },
+          ]
+            .map(
+              (sl) => `
+              <button type="button" class="option-card js-pick-option ${(s.select_style || 'm3-outlined') === sl.id ? 'selected' : ''}"
+                data-field="select_style" data-value="${sl.id}">
+                <strong>${sl.title}</strong>
+                <span>${sl.desc}</span>
+              </button>
+            `
+            )
+            .join('')}
+        </div>
+      </div>
+
+      <!-- 5.7 ESTILO GLOBAL DE CAMPOS NUMÉRICOS (4 ESTILOS MATERIAL DESIGN 3) -->
+      <div class="crm-widget">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:1rem;">
+          <div>
+            <h3 style="font-size:1.08rem;display:flex;align-items:center;gap:0.5rem;">
+              ${svgIcon('zap', 18)}
+              <span>Campos Numéricos Globales (Material Design 3)</span>
+            </h3>
+            <p style="font-size:0.82rem;color:var(--text-muted);">
+              Aplica controles táctiles modernos (− / +) y tipografía tabular a todos los campos de montos, precios y cantidades del sistema.
+            </p>
+          </div>
+          <div style="min-width:190px;">
+            <input type="number" id="preview-global-number-demo" class="form-control" value="250" step="10" min="0" aria-label="Probar campo numérico en vivo" />
+          </div>
+        </div>
+
+        <div class="m3-field-grid-4">
+          ${[
+            {
+              id: 'm3-stepper',
+              title: 'Material 3 Stepper',
+              desc: 'Controles circulares − / + a los costados y número centrado',
+            },
+            {
+              id: 'm3-filled',
+              title: 'Material 3 Tonal Relleno',
+              desc: 'Superficie tonal suave con acento inferior y botones integrados',
+            },
+            {
+              id: 'm3-pill',
+              title: 'Cápsula Expressive',
+              desc: 'Diseño en píldora redondeada con botones rellenos en marca',
+            },
+            {
+              id: 'compact-minimal',
+              title: 'Corporativo Minimalista',
+              desc: 'Compacto con botones discretos a la derecha y alineación tabular',
+            },
+          ]
+            .map(
+              (nm) => `
+              <button type="button" class="option-card js-pick-option ${(s.number_input_style || 'm3-stepper') === nm.id ? 'selected' : ''}"
+                data-field="number_input_style" data-value="${nm.id}">
+                <strong>${nm.title}</strong>
+                <span>${nm.desc}</span>
+              </button>
+            `
+            )
+            .join('')}
+        </div>
+      </div>
+
       <!-- 6. MODELO GLOBAL DE TABLAS Y CARDS RESPONSIVAS DESGLOSABLES -->
       <div class="crm-widget">
         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:1rem;">
@@ -1433,10 +2162,11 @@ function renderTabPersonalization(): string {
         ${previewTableHtml}
       </div>
 
-      <div style="display:flex;justify-content:flex-end;gap:0.75rem;">
+      <div class="m3-sticky-save-bar">
+        <span style="font-size:0.78rem;color:var(--text-secondary);">Los cambios se aplican globalmente a todo el sistema</span>
         <button type="submit" class="btn btn-primary crm-mobile-btn-full" ${disabledAttr}>
           ${svgIcon('save', 16)}
-          <span>Guardar y Aplicar Reglas de Personalización a Todo el Sistema</span>
+          <span>Guardar y Aplicar Reglas</span>
         </button>
       </div>
     </form>
@@ -1456,12 +2186,12 @@ function renderTabRolesAndUsers(): string {
       const modulesPermsHtml = role.permissions
         .map(
           (p) => `
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;padding:0.55rem 0;border-bottom:1px dashed var(--widget-border);">
-            <div>
-              <strong style="font-size:0.84rem;display:block;">${p.module_name}</strong>
-              <span style="font-size:0.72rem;color:var(--text-muted);">${p.category}</span>
+          <div class="m3-role-mod-row">
+            <div class="m3-role-mod-meta">
+              <strong>${p.module_name}</strong>
+              <span>${p.category}</span>
             </div>
-            <div style="display:flex;flex-wrap:wrap;gap:0.3rem;justify-content:flex-end;">
+            <div class="m3-role-perms-grid">
               <span class="micro-perm-pill ${p.can_view ? 'on' : 'off'}" title="Permiso para Ver">
                 ${svgIcon('eye', 12)} <span>Ver</span>
               </span>
@@ -1491,7 +2221,7 @@ function renderTabRolesAndUsers(): string {
                 </h4>
                 <p style="font-size:0.78rem;color:var(--text-muted);margin-top:0.2rem;">${role.description || 'Sin descripción'}</p>
               </div>
-              <span class="badge">${role.user_count || 0} usuarios</span>
+              <span class="badge m3-role-count-badge">${role.user_count || 0} usuarios</span>
             </div>
 
             <div style="margin-top:0.75rem;">
@@ -1896,34 +2626,34 @@ function openUserFormModal(existingUser?: UserItem): void {
       .join('');
 
   dialog.innerHTML = `
-    <form id="user-modal-form" class="crm-form-modal-surface">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:1.1rem;">
+    <form id="user-modal-form" class="crm-form-modal-surface m3-user-modal">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:1.15rem;">
         <div>
           <h3 id="form-dialog-title" style="font-size:1.2rem;">
             ${isEdit ? `Editar Usuario: ${existingUser!.full_name}` : 'Agregar Nuevo Usuario al Sistema'}
           </h3>
-          <p style="font-size:0.82rem;color:var(--text-muted);">Asigne rol, etiquetas minimalistas, credenciales y asignación en ${state.settings?.currency}.</p>
+          <p style="font-size:0.82rem;color:var(--text-muted);">Asigne rol, etiquetas, credenciales y asignación en ${state.settings?.currency}.</p>
         </div>
-        <button type="button" class="btn btn-secondary btn-sm" id="close-user-modal" aria-label="Cerrar modal">
+        <button type="button" class="m3-icon-close-btn" id="close-user-modal" aria-label="Cerrar modal">
           ${svgIcon('close', 16)}
         </button>
       </div>
 
-      <div class="config-grid-2" style="margin-bottom:1rem;">
+      <div class="config-grid-2" style="margin-bottom:0.9rem;">
         <div class="form-group">
           <label class="form-label" for="u-full-name">Nombre Completo *</label>
-          <input type="text" id="u-full-name" class="form-control" value="${existingUser?.full_name || ''}" placeholder="Ej. Andrea Vargas" required />
+          <input type="text" id="u-full-name" class="form-control m3-input" value="${existingUser?.full_name || ''}" placeholder="Ej. Andrea Vargas" required />
         </div>
         <div class="form-group">
           <label class="form-label" for="u-email">Correo Electrónico (Login) *</label>
-          <input type="email" id="u-email" class="form-control" value="${existingUser?.email || ''}" placeholder="andrea@nexuscrm.pe" required />
+          <input type="email" id="u-email" class="form-control m3-input" value="${existingUser?.email || ''}" placeholder="andrea@nexuscrm.pe" required />
         </div>
       </div>
 
-      <div class="config-grid-2" style="margin-bottom:1rem;">
+      <div class="config-grid-2" style="margin-bottom:0.9rem;">
         <div class="form-group">
           <label class="form-label" for="u-role">Rol y Micro-Permisos *</label>
-          <select id="u-role" class="form-select" required>
+          <select id="u-role" class="form-select m3-input" required>
             ${rolesOptionsHtml}
           </select>
         </div>
@@ -1931,48 +2661,54 @@ function openUserFormModal(existingUser?: UserItem): void {
           <label class="form-label" for="u-password">
             ${isEdit ? 'Nueva Contraseña (Opcional)' : 'Contraseña Inicial *'}
           </label>
-          <input type="password" id="u-password" class="form-control" placeholder="${
+          <input type="password" id="u-password" class="form-control m3-input" placeholder="${
             isEdit ? 'Dejar en blanco para mantener actual' : 'Mínimo 6 caracteres'
           }" ${isEdit ? '' : 'value="Nexus2026!" required'} />
         </div>
       </div>
 
-      <div class="config-grid-3" style="margin-bottom:1rem;">
+      <div class="config-grid-3" style="margin-bottom:0.9rem;">
         <div class="form-group">
           <label class="form-label" for="u-phone">Teléfono</label>
-          <input type="tel" id="u-phone" class="form-control" value="${existingUser?.phone || '+51 900 000 000'}" />
+          <input type="tel" id="u-phone" class="form-control m3-input" value="${existingUser?.phone || '+51 900 000 000'}" />
         </div>
         <div class="form-group">
           <label class="form-label" for="u-department">Departamento</label>
-          <input type="text" id="u-department" class="form-control" value="${existingUser?.department || 'Operaciones SaaS'}" />
+          <input type="text" id="u-department" class="form-control m3-input" value="${existingUser?.department || 'Operaciones SaaS'}" />
         </div>
         <div class="form-group">
           <label class="form-label" for="u-job-title">Cargo</label>
-          <input type="text" id="u-job-title" class="form-control" value="${existingUser?.job_title || 'Especialista'}" />
+          <input type="text" id="u-job-title" class="form-control m3-input" value="${existingUser?.job_title || 'Especialista'}" />
         </div>
       </div>
 
-      <div class="config-grid-3" style="margin-bottom:1rem;">
+      <div class="config-grid-3" style="margin-bottom:0.9rem;">
         <div class="form-group">
           <label class="form-label" for="u-quota">Asignación Mensual (${state.settings?.currency})</label>
-          <input type="number" step="0.01" id="u-quota" class="form-control" value="${existingUser?.monthly_quota ?? 20000}" />
+          <input type="number" step="0.01" id="u-quota" class="form-control m3-input" value="${existingUser?.monthly_quota ?? 20000}" />
         </div>
         <div class="form-group">
           <label class="form-label" for="u-status">Estado de Cuenta</label>
-          <select id="u-status" class="form-select">
+          <select id="u-status" class="form-select m3-input">
             <option value="active" ${existingUser?.status !== 'inactive' ? 'selected' : ''}>Activo</option>
             <option value="inactive" ${existingUser?.status === 'inactive' ? 'selected' : ''}>Inactivo</option>
           </select>
         </div>
         <div class="form-group">
           <label class="form-label" for="u-avatar-file">Foto de Perfil (Opcional)</label>
-          <input type="file" id="u-avatar-file" accept="image/*" class="form-control" style="padding:0.4rem;font-size:0.8rem;" />
+          <label for="u-avatar-file" class="m3-user-avatar-upload-pill">
+            <span class="m3-user-avatar-mini">
+              ${uploadedAvatarUrl ? `<img src="${uploadedAvatarUrl}" alt="" />` : svgIcon('camera', 15)}
+            </span>
+            <span id="u-avatar-file-label">${uploadedAvatarUrl ? 'Cambiar foto' : 'Subir foto'}</span>
+            <input type="file" id="u-avatar-file" accept="image/*" style="display:none;" />
+          </label>
         </div>
       </div>
 
       <div class="form-group" style="margin-bottom:1.25rem;">
         <label class="form-label">Etiquetas Asignadas al Usuario (Toque para activar/desactivar)</label>
-        <div id="u-modal-tags-box" style="display:flex;flex-wrap:wrap;gap:0.4rem;padding:0.65rem;border-radius:0.65rem;background:var(--surface-subtle);border:1px solid var(--widget-border);">
+        <div id="u-modal-tags-box" style="display:flex;flex-wrap:wrap;gap:0.4rem;padding:0.75rem;border-radius:16px;background:var(--surface-subtle);border:1px solid var(--widget-border);">
           ${renderUserTagsPicker()}
         </div>
       </div>
@@ -2010,6 +2746,10 @@ function openUserFormModal(existingUser?: UserItem): void {
     const file = avatarInput.files?.[0];
     if (file) {
       uploadedAvatarUrl = await readFileAsDataUrl(file);
+      const mini = dialog.querySelector('.m3-user-avatar-mini');
+      const lbl = dialog.querySelector('#u-avatar-file-label');
+      if (mini) mini.innerHTML = `<img src="${uploadedAvatarUrl}" alt="" />`;
+      if (lbl) lbl.textContent = 'Foto lista';
       showSystemToast('Foto cargada', 'La foto de perfil se aplicará al guardar.', 'info');
     }
   });
@@ -2109,19 +2849,66 @@ function bindWorkspaceEvents(): void {
     renderMainWorkspace();
   });
 
-  // Navegación entre Bandeja de Mensajes y Configuración
+  // Navegación entre Bandeja de Mensajes, Configuración y Modo Dios
   document.querySelectorAll('.js-nav-module').forEach((btn) => {
     btn.addEventListener('click', () => {
       const mod = btn.getAttribute('data-module') as AppState['activeModule'];
       if (mod) {
         state.activeModule = mod;
         state.mobileSidebarOpen = false;
-        renderMainWorkspace();
+        if (mod === 'modo-dios') {
+          loadGodModeOverview();
+        } else if (mod === 'chatbot') {
+          loadBotFlows();
+        } else if (mod === 'crm') {
+          loadCrmOverview();
+        } else if (mod === 'tickets') {
+          loadTicketsData();
+        } else if (mod === 'encuestas') {
+          loadSurveysDashboard();
+        } else {
+          renderMainWorkspace();
+        }
       }
     });
   });
 
-  // Instalación PWA
+  // Clic en Logo / Nombre de Empresa -> Offcanvas flotante redondeado de Plan y Almacenamiento
+  document.getElementById('btn-open-account-offcanvas')?.addEventListener('click', () => {
+    if (!state.settings) return;
+    openAccountPlanOffcanvas({
+      settings: state.settings,
+      storage: state.storageSummary,
+      isSuperAdmin: isSuperAdminUser(),
+      onRefreshStorage: fetchStorageSummary,
+      onOpenGodMode: () => {
+        state.activeModule = 'modo-dios';
+        state.mobileSidebarOpen = false;
+        loadGodModeOverview();
+      },
+    });
+  });
+
+  // Botón en pantalla de bloqueo por plan vencido para que el Super Admin entre a Modo Dios
+  document.getElementById('btn-blocked-open-godmode')?.addEventListener('click', () => {
+    state.activeModule = 'modo-dios';
+    state.mobileSidebarOpen = false;
+    loadGodModeOverview();
+  });
+
+  // Volver a sesión de Super Admin tras impersonar una cuenta
+  document.getElementById('btn-exit-impersonation')?.addEventListener('click', async () => {
+    const adminToken = localStorage.getItem('nexus_crm_god_admin_token');
+    if (!adminToken) return;
+    localStorage.removeItem('nexus_crm_god_admin_token');
+    localStorage.setItem('nexus_crm_token', adminToken);
+    state.token = adminToken;
+    state.activeModule = 'modo-dios';
+    showSystemToast('Modo Dios Restaurado', 'Volviste a tu sesión de Super Administrador.', 'success');
+    await bootstrapApp();
+  });
+
+  // Instalación PWA & Sincronización rápida desde card del sidebar
   document.getElementById('pwa-install-btn')?.addEventListener('click', async () => {
     if (!state.deferredPwaPrompt) return;
     state.deferredPwaPrompt.prompt();
@@ -2129,6 +2916,47 @@ function bindWorkspaceEvents(): void {
     state.deferredPwaPrompt = null;
     renderMainWorkspace();
   });
+
+  document.getElementById('sidebar-check-updates-btn')?.addEventListener('click', () => {
+    checkForSystemUpdates(true);
+  });
+
+  const focusInboxSearch = () => {
+    if (state.activeModule !== 'mensajes') {
+      state.activeModule = 'mensajes';
+      state.mobileSidebarOpen = false;
+      renderMainWorkspace();
+    } else if (state.mobileSidebarOpen) {
+      state.mobileSidebarOpen = false;
+      renderMainWorkspace();
+    }
+    requestAnimationFrame(() => {
+      const input = document.getElementById('inbox-search-input') as HTMLInputElement | null;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    });
+  };
+
+  document.getElementById('sidebar-quick-search-btn')?.addEventListener('click', focusInboxSearch);
+
+  document.getElementById('btn-sidebar-collapse')?.addEventListener('click', () => {
+    const shell = document.querySelector('.app-shell');
+    if (shell) {
+      shell.classList.toggle('sidebar-collapsed');
+    }
+  });
+
+  if (!(window as any).__crmShortcutBound) {
+    (window as any).__crmShortcutBound = true;
+    window.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
+        ev.preventDefault();
+        focusInboxSearch();
+      }
+    });
+  }
 
   // Subir avatar rápido desde el card inferior del sidebar
   const quickAvatarInput = document.getElementById('quick-avatar-upload') as HTMLInputElement | null;
@@ -2182,6 +3010,12 @@ function bindWorkspaceEvents(): void {
     }
   });
 
+  // Si el plan no está renovado y no estamos en Modo Dios, bloquear eventos de módulos
+  const planExp = computePlanExpiryState(state.settings?.plan_status, state.settings?.plan_renewal_date);
+  if (planExp.isExpired && state.activeModule !== 'modo-dios') {
+    return;
+  }
+
   // Si estamos en el módulo Bandeja de Mensajes, enlazar sus eventos
   if (state.activeModule === 'mensajes') {
     bindOmnichannelInboxEvents({
@@ -2201,13 +3035,223 @@ function bindWorkspaceEvents(): void {
     return;
   }
 
+  if (state.activeModule === 'chatbot') {
+    bindBotBuilderEvents(state.botBuilder, apiFetch, () => renderMainWorkspace(), loadBotFlows);
+    return;
+  }
+
+  if (state.activeModule === 'crm') {
+    bindCrmModuleEvents(state.crm, apiFetch, () => renderMainWorkspace(), loadCrmOverview);
+    return;
+  }
+
+  if (state.activeModule === 'tickets') {
+    bindTicketsModuleEvents(
+      state.tickets,
+      apiFetch,
+      () => renderMainWorkspace(),
+      loadTicketsData,
+      (convId) => {
+        state.omnichannel.selectedConversationId = convId;
+        state.activeModule = 'mensajes';
+        loadInboxAndConnections().then(() => renderMainWorkspace());
+      }
+    );
+    return;
+  }
+
+  if (state.activeModule === 'encuestas') {
+    bindSurveysModuleEvents(state.surveys, apiFetch, () => renderMainWorkspace(), loadSurveysDashboard);
+    return;
+  }
+
+  // Si estamos en el módulo MODO DIOS
+  if (state.activeModule === 'modo-dios') {
+    bindGodModeEvents({
+      god: state.godMode,
+      apiFetch,
+      getToken: () => state.token,
+      onReloadOverview: loadGodModeOverview,
+      onSettingsUpdated: (updatedSettings, updatedStorage) => {
+        state.settings = { ...(state.settings || DEFAULT_SYSTEM_SETTINGS), ...updatedSettings };
+        state.storageSummary = updatedStorage;
+      },
+      onImpersonate: async (userId, userName) => {
+        try {
+          if (state.token && !localStorage.getItem('nexus_crm_god_admin_token')) {
+            localStorage.setItem('nexus_crm_god_admin_token', state.token);
+          }
+          const res = await apiFetch<{ token: string; user: UserItem }>('/api/god-mode/impersonate', {
+            method: 'POST',
+            body: JSON.stringify({ userId }),
+          });
+          localStorage.setItem('nexus_crm_token', res.token);
+          state.token = res.token;
+          state.activeModule = 'mensajes';
+          showSystemToast(
+            'Sesión Iniciada como Usuario',
+            `Entraste a la cuenta de ${userName}. Puedes volver desde el botón "Volver a Modo Dios".`,
+            'info'
+          );
+          await bootstrapApp();
+        } catch (err) {
+          showSystemToast('Error entrando a la cuenta', (err as Error).message, 'danger');
+        }
+      },
+      rerender: () => renderMainWorkspace(),
+    });
+    return;
+  }
+
   // Cambio de pestañas internas en Configuración
   document.querySelectorAll('.js-switch-config-tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const tab = btn.getAttribute('data-tab') as AppState['activeConfigTab'];
       if (tab) {
         state.activeConfigTab = tab;
         renderMainWorkspace();
+        if (tab === 'updates') {
+          try {
+            state.updateStatus = await apiFetch<NonNullable<AppState['updateStatus']>>('/api/system/update-status');
+            renderMainWorkspace();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    });
+  });
+
+  // Eventos Pestaña 6: Actualización y Vinculación por Llave API
+  if (state.activeConfigTab === 'updates') {
+    if (!state.updateStatus) {
+      apiFetch<NonNullable<AppState['updateStatus']>>('/api/system/update-status')
+        .then((res) => {
+          state.updateStatus = res;
+          if (state.activeConfigTab === 'updates') renderMainWorkspace();
+        })
+        .catch(() => {});
+    }
+
+    document.getElementById('btn-check-system-updates')?.addEventListener('click', async () => {
+      try {
+        const res = await apiFetch<NonNullable<AppState['updateStatus']>>('/api/system/check-updates', {
+          method: 'POST',
+        });
+        state.updateStatus = res;
+        showSystemToast(
+          res.hasUpdate ? `Nueva versión v${res.latestVersion} disponible` : 'Sistema Actualizado',
+          res.hasUpdate
+            ? res.releaseNotes || 'Hay una nueva actualización lista.'
+            : `Ya tienes instalada la última versión (v${res.currentVersion}).`,
+          res.hasUpdate ? 'warning' : 'success'
+        );
+        renderMainWorkspace();
+      } catch (err) {
+        showSystemToast('Error verificando actualizaciones', (err as Error).message, 'danger');
+      }
+    });
+
+    document.getElementById('btn-apply-github-update')?.addEventListener('click', async () => {
+      const ok = await showSystemConfirmModal({
+        title: 'Actualizar Sistema desde GitHub',
+        description:
+          'Se creará automáticamente un respaldo completo en ./data/backups/, se descargará solo el código nuevo de gustavoturbo62-cmyk/CRM-NEXUS (sin tocar .env ni la base de datos de producción) y se recompilará. ¿Continuar?',
+        confirmLabel: 'Sí, actualizar seguro',
+      });
+      if (!ok) return;
+      const btn = document.getElementById('btn-apply-github-update') as HTMLButtonElement | null;
+      if (btn) btn.disabled = true;
+      try {
+        showSystemToast('Actualizando...', 'Creando backup automático y descargando código desde GitHub...', 'info');
+        const res = await apiFetch<{
+          ok: boolean;
+          message: string;
+          newVersion: string;
+          backupPath: string;
+        }>('/api/system/apply-update', {
+          method: 'POST',
+          body: JSON.stringify({ autoRestart: false }),
+        });
+        showSystemToast(
+          `Actualizado a v${res.newVersion}`,
+          `${res.message} Recarga la página o reinicia el servicio para aplicar cambios de servidor.`,
+          'success'
+        );
+        state.updateStatus = await apiFetch<NonNullable<AppState['updateStatus']>>('/api/system/update-status');
+        renderMainWorkspace();
+      } catch (err) {
+        showSystemToast('Error al actualizar', (err as Error).message, 'danger');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    document.getElementById('btn-pair-master-key')?.addEventListener('click', async () => {
+      const input = document.getElementById('input-master-pairing-key') as HTMLInputElement | null;
+      const pairingKey = input?.value.trim() || '';
+      if (!pairingKey) {
+        showSystemToast('Llave requerida', 'Pega la llave NCRM-... generada en tu Panel Maestro.', 'warning');
+        return;
+      }
+      try {
+        const res = await apiFetch<NonNullable<AppState['updateStatus']> & { ok: boolean; message: string }>(
+          '/api/system/master-pair',
+          {
+            method: 'POST',
+            body: JSON.stringify({ pairingKey }),
+          }
+        );
+        state.updateStatus = res;
+        showSystemToast(
+          res.ok ? 'CRM Vinculado en Tiempo Real' : 'Llave Guardada',
+          res.message,
+          res.ok ? 'success' : 'warning'
+        );
+        renderMainWorkspace();
+      } catch (err) {
+        showSystemToast('Error vinculando CRM', (err as Error).message, 'danger');
+      }
+    });
+
+    document.getElementById('btn-unpair-master-key')?.addEventListener('click', async () => {
+      try {
+        const res = await apiFetch<NonNullable<AppState['updateStatus']>>('/api/system/master-unpair', {
+          method: 'POST',
+        });
+        state.updateStatus = res;
+        showSystemToast('Desvinculado', 'Este CRM se desconectó del Panel Maestro.', 'info');
+        renderMainWorkspace();
+      } catch (err) {
+        showSystemToast('Error desvinculando', (err as Error).message, 'danger');
+      }
+    });
+  }
+
+  // Selección instantánea de Tema de Chat (iOS, Material 3 Expressive, WhatsApp)
+  document.querySelectorAll('.js-pick-chat-theme').forEach((card) => {
+    card.addEventListener('click', async () => {
+      const chosen = card.getAttribute('data-chat-theme') as SystemSettings['chat_theme'];
+      if (!chosen || !state.settings) return;
+      state.settings.chat_theme = chosen;
+      applyGlobalSystemRules(state.settings);
+      renderMainWorkspace();
+      try {
+        const res = await apiFetch<{ settings: SystemSettings }>('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ chat_theme: chosen }),
+        });
+        if (res?.settings) {
+          state.settings = res.settings;
+          applyGlobalSystemRules(res.settings);
+        }
+        showSystemToast(
+          'Tema de chat aplicado',
+          `Se activó el estilo ${chosen === 'ios' ? 'iOS (iMessage)' : chosen === 'whatsapp' ? 'WhatsApp Moderno' : 'Material 3 Expressive'}.`,
+          'success'
+        );
+      } catch (err: any) {
+        showSystemToast('Error guardando tema', err.message, 'danger');
       }
     });
   });
@@ -2375,6 +3419,20 @@ function bindWorkspaceEvents(): void {
     if (ok) {
       showSystemToast('Acción Confirmada', 'El modal global respondió correctamente.', 'success');
     }
+  });
+
+  document.getElementById('btn-test-datepicker')?.addEventListener('click', () => {
+    openM3DatePicker({
+      title: `Vista Previa (${s.datepicker_style || 'm3-expressive'})`,
+      initialValue: new Date().toISOString().slice(0, 10),
+      onSelect: (iso) => {
+        showSystemToast(
+          'Fecha Seleccionada',
+          `Elegiste ${formatShortDate(iso)} con el calendario global "${s.datepicker_style || 'm3-expressive'}".`,
+          'success'
+        );
+      },
+    });
   });
 
   document.getElementById('btn-toggle-mobile-table-sim')?.addEventListener('click', () => {
@@ -2552,8 +3610,130 @@ function setupGlobalEscLockShortcut(): void {
 // ARRANQUE INICIAL DE LA APLICACIÓN
 // ============================================================================
 async function bootstrapApp(): Promise<void> {
+  // Soporte para acceso directo 1-clic (SSO) desde el Panel Maestro (app.midominio.com)
+  const urlParams = new URLSearchParams(window.location.search);
+  const ssoToken = urlParams.get('sso');
+  if (ssoToken) {
+    localStorage.setItem('nexus_crm_token', ssoToken);
+    state.token = ssoToken;
+    urlParams.delete('sso');
+    const cleanUrl = `${window.location.pathname}${urlParams.toString() ? `?${urlParams.toString()}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, document.title, cleanUrl);
+  }
+
   registerPwaServiceWorker();
   setupGlobalEscLockShortcut();
+
+  // Interceptor global: cualquier <input type="date"> en todo el CRM usa automáticamente el Calendario Material Design 3
+  if (!(window as any).__m3GlobalDateBound) {
+    (window as any).__m3GlobalDateBound = true;
+    document.addEventListener('click', (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (target && target.tagName === 'INPUT' && (target as HTMLInputElement).type === 'date') {
+        const input = target as HTMLInputElement;
+        if (input.disabled || input.readOnly) return;
+        ev.preventDefault();
+        const labelEl = input.id ? document.querySelector(`label[for="${input.id}"]`) : null;
+        openM3DatePicker({
+          title: labelEl?.textContent?.trim() || 'Seleccionar fecha',
+          initialValue: input.value,
+          onSelect: (iso) => {
+            input.value = iso;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+          },
+        });
+      }
+    });
+
+    // Interceptor global: cualquier <select> del CRM usa el Popover Desplegable Material Design 3
+    document.addEventListener('mousedown', (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (target && target.tagName === 'SELECT') {
+        const sel = target as HTMLSelectElement;
+        if (sel.disabled || sel.multiple || sel.size > 1) return;
+        ev.preventDefault();
+        sel.focus();
+        openM3SelectPopover(sel);
+      }
+    });
+
+    document.addEventListener('keydown', (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        target.tagName === 'SELECT' &&
+        (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'ArrowDown')
+      ) {
+        const sel = target as HTMLSelectElement;
+        if (sel.disabled || sel.multiple || sel.size > 1) return;
+        ev.preventDefault();
+        openM3SelectPopover(sel);
+      }
+    });
+
+    // Enhancer global automático para todos los <input type="number"> (controles Material Design 3 − / +)
+    const enhanceAllNumberInputs = () => {
+      document.querySelectorAll('input[type="number"]').forEach((node) => {
+        const input = node as HTMLInputElement;
+        if (
+          input.dataset.m3NumEnhanced === '1' ||
+          input.classList.contains('m3-stepper-input') ||
+          input.closest('.m3-number-wrap') ||
+          input.closest('.m3-stepper-input-wrap')
+        ) {
+          return;
+        }
+        input.dataset.m3NumEnhanced = '1';
+        const parent = input.parentElement;
+        if (!parent) return;
+
+        const wrap = document.createElement('div');
+        wrap.className = 'm3-number-wrap';
+
+        const minusBtn = document.createElement('button');
+        minusBtn.type = 'button';
+        minusBtn.className = 'm3-num-btn m3-num-minus';
+        minusBtn.setAttribute('aria-label', 'Disminuir');
+        minusBtn.textContent = '−';
+
+        const plusBtn = document.createElement('button');
+        plusBtn.type = 'button';
+        plusBtn.className = 'm3-num-btn m3-num-plus';
+        plusBtn.setAttribute('aria-label', 'Aumentar');
+        plusBtn.textContent = '+';
+
+        const stepValue = (dir: 1 | -1) => {
+          if (input.disabled || input.readOnly) return;
+          const stepAttr = Number(input.step);
+          const step = Number.isFinite(stepAttr) && stepAttr > 0 ? stepAttr : 1;
+          const cur = Number(input.value || 0);
+          let next = Math.round((cur + dir * step) * 10000) / 10000;
+          if (input.min !== '' && Number.isFinite(Number(input.min))) {
+            next = Math.max(Number(input.min), next);
+          }
+          if (input.max !== '' && Number.isFinite(Number(input.max))) {
+            next = Math.min(Number(input.max), next);
+          }
+          input.value = String(next);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+
+        minusBtn.addEventListener('click', () => stepValue(-1));
+        plusBtn.addEventListener('click', () => stepValue(1));
+
+        parent.insertBefore(wrap, input);
+        wrap.appendChild(minusBtn);
+        wrap.appendChild(input);
+        wrap.appendChild(plusBtn);
+      });
+    };
+
+    enhanceAllNumberInputs();
+    const numObserver = new MutationObserver(() => enhanceAllNumberInputs());
+    numObserver.observe(document.body, { childList: true, subtree: true });
+  }
 
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
     if (state.settings) applyGlobalSystemRules(state.settings);

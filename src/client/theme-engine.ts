@@ -1,5 +1,5 @@
 import { SystemSettings, GlobalTableColumn } from './types';
-import { svgIcon } from './icons';
+import { svgIcon, IconName } from './icons';
 
 let activeSettings: SystemSettings | null = null;
 
@@ -60,6 +60,10 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   table_card_collapse_threshold: 768,
   favicon_url: '',
   pwa_logo_url: '',
+  chat_theme: 'material3',
+  datepicker_style: 'm3-expressive',
+  select_style: 'm3-outlined',
+  number_input_style: 'm3-stepper',
 };
 
 export function applyGlobalSystemRules(settings?: Partial<SystemSettings> | null): void {
@@ -69,6 +73,10 @@ export function applyGlobalSystemRules(settings?: Partial<SystemSettings> | null
   };
   activeSettings = s;
   const root = document.documentElement;
+  root.setAttribute('data-chat-theme', s.chat_theme || 'material3');
+  root.setAttribute('data-datepicker-style', s.datepicker_style || 'm3-expressive');
+  root.setAttribute('data-select-style', s.select_style || 'm3-outlined');
+  root.setAttribute('data-number-style', s.number_input_style || 'm3-stepper');
 
   // 1. Light & Dark Mode Custom Colors for Page Background, Buttons and Widgets
   root.style.setProperty('--btn-bg-light', s.btn_bg_light || '#4f46e5');
@@ -380,13 +388,25 @@ export function showSystemConfirmModal(options: {
     `;
 
     let settled = false;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter') {
+        const activeId = (document.activeElement as HTMLElement | null)?.id;
+        if (activeId === 'modal-cancel-btn') return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        finish(true);
+      }
+    };
+
     const finish = (result: boolean) => {
       if (settled) return;
       settled = true;
+      document.removeEventListener('keydown', onKeyDown, true);
       if (dialog.open) dialog.close();
       resolve(result);
     };
 
+    document.addEventListener('keydown', onKeyDown, true);
     dialog.querySelector('#modal-cancel-btn')?.addEventListener('click', () => finish(false));
     dialog.querySelector('#modal-confirm-btn')?.addEventListener('click', () => finish(true));
     dialog.addEventListener(
@@ -398,6 +418,153 @@ export function showSystemConfirmModal(options: {
     );
 
     dialog.showModal();
+    (dialog.querySelector('#modal-confirm-btn') as HTMLButtonElement | null)?.focus();
+  });
+}
+
+export interface SystemFormModalField {
+  name: string;
+  label: string;
+  type?: 'text' | 'number' | 'date' | 'email' | 'tel' | 'textarea' | 'select';
+  value?: string;
+  placeholder?: string;
+  required?: boolean;
+  min?: number;
+  max?: number;
+  options?: Array<{ value: string; label: string }>;
+}
+
+/**
+ * Modal global de formularios del sistema (reemplaza por completo window.prompt).
+ * Respeta el estilo (modal_style) y posición (modal_position) globales y Material Design 3.
+ */
+export function showSystemFormModal(options: {
+  title: string;
+  subtitle?: string;
+  icon?: IconName;
+  fields: SystemFormModalField[];
+  confirmLabel?: string;
+  cancelLabel?: string;
+}): Promise<Record<string, string> | null> {
+  return new Promise((resolve) => {
+    const dialog = (document.getElementById('global-form-dialog') ||
+      document.getElementById('global-confirm-dialog')) as HTMLDialogElement | null;
+    if (!dialog) {
+      resolve(null);
+      return;
+    }
+
+    if (!dialogFallbackInitialized) {
+      const confirmDialog = document.getElementById('global-confirm-dialog') as HTMLDialogElement | null;
+      if (confirmDialog) ensureDialogLightDismissFallback(confirmDialog);
+      ensureDialogLightDismissFallback(dialog);
+      dialogFallbackInitialized = true;
+    }
+
+    const esc = (s: string) =>
+      String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const style = activeSettings?.modal_style || 'modern-clean';
+    const position = activeSettings?.modal_position || 'center';
+
+    const fieldsHtml = options.fields
+      .map((f) => {
+        const reqAttr = f.required ? 'required' : '';
+        const val = esc(f.value ?? '');
+        const ph = esc(f.placeholder ?? '');
+        let control = '';
+        if (f.type === 'textarea') {
+          control = `<textarea class="form-control" name="${esc(f.name)}" rows="3" placeholder="${ph}" ${reqAttr}>${val}</textarea>`;
+        } else if (f.type === 'select') {
+          control = `
+            <select class="form-select" name="${esc(f.name)}" ${reqAttr}>
+              ${(f.options || [])
+                .map(
+                  (opt) =>
+                    `<option value="${esc(opt.value)}" ${opt.value === (f.value ?? '') ? 'selected' : ''}>${esc(opt.label)}</option>`
+                )
+                .join('')}
+            </select>
+          `;
+        } else {
+          const minAttr = f.min !== undefined ? `min="${f.min}"` : '';
+          const maxAttr = f.max !== undefined ? `max="${f.max}"` : '';
+          control = `<input type="${f.type || 'text'}" class="form-control" name="${esc(f.name)}" value="${val}" placeholder="${ph}" ${minAttr} ${maxAttr} ${reqAttr} />`;
+        }
+        return `
+          <div class="form-group">
+            <label class="form-label">${esc(f.label)}${f.required ? ' *' : ''}</label>
+            ${control}
+          </div>
+        `;
+      })
+      .join('');
+
+    dialog.setAttribute('data-position', position);
+    dialog.innerHTML = `
+      <form class="crm-modal-surface" data-style="${style}" id="sys-global-form-el">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;margin-bottom:1rem;">
+          <div style="display:flex;align-items:center;gap:0.7rem;">
+            <div style="width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;background:color-mix(in srgb, var(--widget-accent) 16%, transparent);color:var(--widget-accent);flex-shrink:0;">
+              ${svgIcon(options.icon || 'plus', 20)}
+            </div>
+            <div>
+              <h3 style="font-size:1.08rem;margin:0;">${esc(options.title)}</h3>
+              ${options.subtitle ? `<span style="font-size:0.76rem;color:var(--text-muted);">${esc(options.subtitle)}</span>` : ''}
+            </div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-icon" id="sys-form-close-x" aria-label="Cerrar">
+            ${svgIcon('close', 16)}
+          </button>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:0.85rem;margin-bottom:1.25rem;max-height:62vh;overflow-y:auto;padding-right:0.15rem;">
+          ${fieldsHtml}
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;gap:0.65rem;">
+          <button type="button" class="btn btn-secondary" id="sys-form-cancel-btn">
+            ${esc(options.cancelLabel || 'Cancelar')}
+          </button>
+          <button type="submit" class="btn btn-primary" id="sys-form-submit-btn">
+            ${svgIcon('check', 15)}
+            <span>${esc(options.confirmLabel || 'Guardar')}</span>
+          </button>
+        </div>
+      </form>
+    `;
+
+    let settled = false;
+    const finish = (result: Record<string, string> | null) => {
+      if (settled) return;
+      settled = true;
+      if (dialog.open) dialog.close();
+      resolve(result);
+    };
+
+    const formEl = dialog.querySelector('#sys-global-form-el') as HTMLFormElement | null;
+    dialog.querySelector('#sys-form-cancel-btn')?.addEventListener('click', () => finish(null));
+    dialog.querySelector('#sys-form-close-x')?.addEventListener('click', () => finish(null));
+    formEl?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const fd = new FormData(formEl);
+      const data: Record<string, string> = {};
+      for (const f of options.fields) {
+        data[f.name] = String(fd.get(f.name) ?? '').trim();
+      }
+      finish(data);
+    });
+    dialog.addEventListener('close', () => finish(null), { once: true });
+
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+    const firstInput = formEl?.querySelector('input, textarea, select') as HTMLElement | null;
+    setTimeout(() => firstInput?.focus(), 40);
   });
 }
 

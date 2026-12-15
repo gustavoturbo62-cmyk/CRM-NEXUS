@@ -232,9 +232,34 @@ export async function initializeSchema(): Promise<void> {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
 
+    -- Registro de archivos multimedia (Cloudflare R2 / local) para cuota de 3GB y Modo Dios
+    CREATE TABLE IF NOT EXISTS storage_files (
+      id SERIAL PRIMARY KEY,
+      storage_provider VARCHAR(20) NOT NULL DEFAULT 'local',
+      object_key TEXT NOT NULL,
+      public_url TEXT NOT NULL,
+      filename VARCHAR(200) NOT NULL DEFAULT '',
+      mime_type VARCHAR(100) NOT NULL DEFAULT 'application/octet-stream',
+      folder VARCHAR(60) NOT NULL DEFAULT 'chat',
+      size_bytes BIGINT NOT NULL DEFAULT 0,
+      original_size_bytes BIGINT NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
     ALTER TABLE channel_connections ALTER COLUMN wa_qr_session_code TYPE TEXT;
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS plan_name VARCHAR(80) NOT NULL DEFAULT 'Plan Emprendedor';
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS plan_price_usd NUMERIC(10, 2) NOT NULL DEFAULT 19.00;
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS plan_status VARCHAR(30) NOT NULL DEFAULT 'active';
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS plan_start_date VARCHAR(40) NOT NULL DEFAULT '';
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS plan_renewal_date VARCHAR(40) NOT NULL DEFAULT '';
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS storage_quota_gb NUMERIC(10, 2) NOT NULL DEFAULT 3.00;
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS storage_extra_price_usd NUMERIC(10, 2) NOT NULL DEFAULT 2.00;
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS storage_upgrade_url TEXT NOT NULL DEFAULT '';
     ALTER TABLE omnichannel_conversations ADD COLUMN IF NOT EXISTS tags_json JSONB NOT NULL DEFAULT '[]'::jsonb;
     ALTER TABLE omnichannel_conversations ADD COLUMN IF NOT EXISTS assigned_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
+    ALTER TABLE omnichannel_conversations ADD COLUMN IF NOT EXISTS avatar_url TEXT NOT NULL DEFAULT '';
+    ALTER TABLE omnichannel_conversations ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE omnichannel_conversations ADD COLUMN IF NOT EXISTS is_closed BOOLEAN NOT NULL DEFAULT false;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS tags_json JSONB NOT NULL DEFAULT '[]'::jsonb;
     ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS media_type VARCHAR(20) NOT NULL DEFAULT 'none';
     ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS media_url TEXT NOT NULL DEFAULT '';
@@ -243,6 +268,23 @@ export async function initializeSchema(): Promise<void> {
     ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS wa_message_id VARCHAR(120) NOT NULL DEFAULT '';
     ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS toast_position_mobile VARCHAR(40) NOT NULL DEFAULT 'top-center';
     ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS toast_position_tablet VARCHAR(40) NOT NULL DEFAULT 'top-right';
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS chat_theme VARCHAR(40) NOT NULL DEFAULT 'material3';
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS datepicker_style VARCHAR(40) NOT NULL DEFAULT 'm3-expressive';
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS select_style VARCHAR(40) NOT NULL DEFAULT 'm3-outlined';
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS number_input_style VARCHAR(40) NOT NULL DEFAULT 'm3-stepper';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS octuvia_api_key TEXT NOT NULL DEFAULT '';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS octuvia_account_id VARCHAR(120) NOT NULL DEFAULT '';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS octuvia_webhook_secret TEXT NOT NULL DEFAULT '';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS octuvia_platform VARCHAR(40) NOT NULL DEFAULT 'whatsapp';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS r2_account_id VARCHAR(120) NOT NULL DEFAULT '';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS r2_access_key_id VARCHAR(160) NOT NULL DEFAULT '';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS r2_secret_access_key TEXT NOT NULL DEFAULT '';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS r2_bucket_name VARCHAR(120) NOT NULL DEFAULT '';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS r2_public_url TEXT NOT NULL DEFAULT '';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS master_panel_url TEXT NOT NULL DEFAULT '';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS master_instance_key TEXT NOT NULL DEFAULT '';
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS latest_available_version VARCHAR(40) NOT NULL DEFAULT '1.0.0';
+    ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS latest_release_notes TEXT NOT NULL DEFAULT '';
     ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS delivery_status VARCHAR(20) NOT NULL DEFAULT 'read';
     ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS reply_to_id INTEGER REFERENCES omnichannel_messages(id) ON DELETE SET NULL;
     ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS reply_to_sender VARCHAR(120) NOT NULL DEFAULT '';
@@ -252,6 +294,168 @@ export async function initializeSchema(): Promise<void> {
     ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS is_forwarded BOOLEAN NOT NULL DEFAULT false;
     ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS is_edited BOOLEAN NOT NULL DEFAULT false;
     ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS is_pinned BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS reactions_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+    ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS system_event_type VARCHAR(40) NOT NULL DEFAULT '';
+    ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS system_event_meta JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+    ALTER TABLE omnichannel_conversations ADD COLUMN IF NOT EXISTS bot_enabled BOOLEAN NOT NULL DEFAULT true;
+    ALTER TABLE omnichannel_conversations ADD COLUMN IF NOT EXISTS bot_paused_by INTEGER REFERENCES users(id) ON DELETE SET NULL;
+
+    -- =========================================================================
+    -- MÓDULO CHATBOT BUILDER: Flujos Visuales y Sesiones Activas
+    -- =========================================================================
+    CREATE TABLE IF NOT EXISTS bot_flows (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(160) NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      channel VARCHAR(30) NOT NULL DEFAULT 'all', -- 'all' | 'whatsapp' | 'facebook' | 'instagram' | 'tiktok'
+      trigger_type VARCHAR(30) NOT NULL DEFAULT 'keyword', -- 'keyword' | 'first_message' | 'always'
+      trigger_keywords JSONB NOT NULL DEFAULT '[]'::jsonb,
+      is_active BOOLEAN NOT NULL DEFAULT false,
+      nodes_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS bot_sessions (
+      id SERIAL PRIMARY KEY,
+      conversation_id INTEGER NOT NULL REFERENCES omnichannel_conversations(id) ON DELETE CASCADE,
+      flow_id INTEGER NOT NULL REFERENCES bot_flows(id) ON DELETE CASCADE,
+      current_node_id VARCHAR(80) NOT NULL DEFAULT '',
+      state VARCHAR(30) NOT NULL DEFAULT 'active', -- 'active' | 'waiting_input' | 'paused_by_agent' | 'completed'
+      variables_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+      paused_until TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(conversation_id, flow_id)
+    );
+
+    -- =========================================================================
+    -- MÓDULO CRM: Contactos 360°, Etapas Pipeline y Oportunidades (Kanban)
+    -- =========================================================================
+    CREATE TABLE IF NOT EXISTS crm_contacts (
+      id SERIAL PRIMARY KEY,
+      full_name VARCHAR(160) NOT NULL,
+      company VARCHAR(160) NOT NULL DEFAULT '',
+      contact_type VARCHAR(30) NOT NULL DEFAULT 'individual', -- 'individual' | 'company'
+      phone VARCHAR(60) NOT NULL DEFAULT '',
+      email VARCHAR(160) NOT NULL DEFAULT '',
+      tax_id VARCHAR(40) NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      job_position VARCHAR(120) NOT NULL DEFAULT '',
+      website VARCHAR(180) NOT NULL DEFAULT '',
+      language VARCHAR(40) NOT NULL DEFAULT 'Español',
+      country VARCHAR(80) NOT NULL DEFAULT 'Perú',
+      avatar_url TEXT NOT NULL DEFAULT '',
+      tags_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      custom_fields_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+      internal_note TEXT NOT NULL DEFAULT '',
+      conversation_id INTEGER REFERENCES omnichannel_conversations(id) ON DELETE SET NULL,
+      is_archived BOOLEAN NOT NULL DEFAULT false,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS crm_pipeline_stages (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(100) NOT NULL,
+      slug VARCHAR(60) NOT NULL UNIQUE,
+      color VARCHAR(20) NOT NULL DEFAULT '#6366f1',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS crm_deals (
+      id SERIAL PRIMARY KEY,
+      title VARCHAR(180) NOT NULL,
+      contact_id INTEGER REFERENCES crm_contacts(id) ON DELETE SET NULL,
+      conversation_id INTEGER REFERENCES omnichannel_conversations(id) ON DELETE SET NULL,
+      stage_id INTEGER NOT NULL REFERENCES crm_pipeline_stages(id) ON DELETE RESTRICT,
+      amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+      close_date VARCHAR(30) NOT NULL DEFAULT '',
+      assigned_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      status VARCHAR(30) NOT NULL DEFAULT 'open', -- 'open' | 'won' | 'lost'
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    -- =========================================================================
+    -- MÓDULO HELPDESK: Tickets con SLA, Prioridades y Estados
+    -- =========================================================================
+    CREATE TABLE IF NOT EXISTS crm_tickets (
+      id SERIAL PRIMARY KEY,
+      ticket_code VARCHAR(30) NOT NULL UNIQUE,
+      subject VARCHAR(200) NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      category VARCHAR(80) NOT NULL DEFAULT 'Soporte',
+      sub_category VARCHAR(80) NOT NULL DEFAULT '',
+      ticket_type VARCHAR(60) NOT NULL DEFAULT 'Consulta',
+      priority VARCHAR(20) NOT NULL DEFAULT 'medium', -- 'low' | 'medium' | 'high' | 'critical'
+      status VARCHAR(30) NOT NULL DEFAULT 'open', -- 'open' | 'in_progress' | 'resolved' | 'closed' | 'rejected' | 'on_hold'
+      source_channel VARCHAR(30) NOT NULL DEFAULT 'whatsapp',
+      conversation_id INTEGER REFERENCES omnichannel_conversations(id) ON DELETE SET NULL,
+      contact_id INTEGER REFERENCES crm_contacts(id) ON DELETE SET NULL,
+      assigned_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_by_name VARCHAR(120) NOT NULL DEFAULT 'Sistema',
+      sla_due_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    -- =========================================================================
+    -- MÓDULO ENCUESTAS: CSAT / NPS / CES Automáticas
+    -- =========================================================================
+    CREATE TABLE IF NOT EXISTS crm_surveys (
+      id SERIAL PRIMARY KEY,
+      title VARCHAR(160) NOT NULL,
+      type VARCHAR(20) NOT NULL DEFAULT 'csat', -- 'nps' | 'csat' | 'ces'
+      question_text TEXT NOT NULL DEFAULT 'Del 1 al 10, ¿qué tan satisfecho estás con la atención recibida?',
+      is_active BOOLEAN NOT NULL DEFAULT true,
+      trigger_on_close BOOLEAN NOT NULL DEFAULT false,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS crm_survey_responses (
+      id SERIAL PRIMARY KEY,
+      survey_id INTEGER NOT NULL REFERENCES crm_surveys(id) ON DELETE CASCADE,
+      conversation_id INTEGER REFERENCES omnichannel_conversations(id) ON DELETE SET NULL,
+      contact_id INTEGER REFERENCES crm_contacts(id) ON DELETE SET NULL,
+      score INTEGER,
+      comment TEXT NOT NULL DEFAULT '',
+      status VARCHAR(20) NOT NULL DEFAULT 'answered', -- 'sent' | 'answered' | 'skipped'
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    -- Índices críticos para rendimiento y deduplicación atómica
+    CREATE INDEX IF NOT EXISTS idx_omnichannel_messages_conv_id
+      ON omnichannel_messages(conversation_id, id);
+    CREATE INDEX IF NOT EXISTS idx_omnichannel_conversations_updated
+      ON omnichannel_conversations(updated_at DESC, id ASC);
+    CREATE INDEX IF NOT EXISTS idx_omnichannel_conversations_channel_handle
+      ON omnichannel_conversations(channel, contact_handle);
+    CREATE INDEX IF NOT EXISTS idx_conversation_notes_conv_id
+      ON conversation_notes(conversation_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_crm_deals_stage_id ON crm_deals(stage_id);
+    CREATE INDEX IF NOT EXISTS idx_crm_tickets_conv_id ON crm_tickets(conversation_id);
+    CREATE INDEX IF NOT EXISTS idx_crm_tickets_status ON crm_tickets(status);
+    CREATE INDEX IF NOT EXISTS idx_bot_sessions_conv_id ON bot_sessions(conversation_id);
+    CREATE INDEX IF NOT EXISTS idx_survey_responses_survey_id ON crm_survey_responses(survey_id);
+  `);
+
+  // Limpiar posibles wa_message_id duplicados previos antes de crear el índice único parcial
+  await db.exec(`
+    DELETE FROM omnichannel_messages m
+    USING omnichannel_messages dup
+    WHERE m.wa_message_id <> ''
+      AND m.wa_message_id = dup.wa_message_id
+      AND m.id > dup.id;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_omnichannel_messages_wa_id_unique
+      ON omnichannel_messages(wa_message_id)
+      WHERE wa_message_id <> '';
   `);
 
   // Ensure singleton row in system_settings
@@ -290,9 +494,14 @@ export async function initializeSchema(): Promise<void> {
   const adminHash = await bcrypt.hash('Admin123!', 10);
   await db.query(`UPDATE users SET password_hash = $1, status = 'active' WHERE id = 1 OR email = 'admin@nexuscrm.pe'`, [adminHash]).catch(() => {});
 
-  // Keep ONLY 'mensajes' (Bandeja Principal) and 'configuracion' in modules_catalog
-  await db.query(`DELETE FROM role_permissions WHERE module_key NOT IN ('mensajes', 'configuracion')`);
-  await db.query(`DELETE FROM modules_catalog WHERE module_key NOT IN ('mensajes', 'configuracion')`);
+  // Catálogo oficial de módulos activos del sistema
+  const activeModuleKeys = ['mensajes', 'chatbot', 'crm', 'tickets', 'encuestas', 'configuracion'];
+  await db.query(
+    `DELETE FROM role_permissions WHERE module_key NOT IN ('mensajes', 'chatbot', 'crm', 'tickets', 'encuestas', 'configuracion')`
+  );
+  await db.query(
+    `DELETE FROM modules_catalog WHERE module_key NOT IN ('mensajes', 'chatbot', 'crm', 'tickets', 'encuestas', 'configuracion')`
+  );
 
   const coreModules = [
     {
@@ -303,11 +512,39 @@ export async function initializeSchema(): Promise<void> {
       order: 1,
     },
     {
+      key: 'chatbot',
+      name: 'Chatbot Builder',
+      description: 'Constructor visual de flujos automatizados de chatbot omnicanal y reglas Bot/Humano',
+      category: 'Automatización',
+      order: 2,
+    },
+    {
+      key: 'crm',
+      name: 'CRM y Pipeline',
+      description: 'Tablero Kanban de oportunidades, leads y ficha 360 de contactos',
+      category: 'Comercial',
+      order: 3,
+    },
+    {
+      key: 'tickets',
+      name: 'Helpdesk y Tickets',
+      description: 'Gestión de tickets con SLA, prioridades, asignación y tarjetas embebidas en chat',
+      category: 'Soporte',
+      order: 4,
+    },
+    {
+      key: 'encuestas',
+      name: 'Encuestas CSAT/NPS',
+      description: 'Medición automática de satisfacción (CSAT, NPS y CES) al cierre de conversaciones',
+      category: 'Analítica',
+      order: 5,
+    },
+    {
       key: 'configuracion',
       name: 'Configuración',
       description: 'Configuración global de empresa, personalización de estilos/PWA, roles, usuarios y conexiones',
       category: 'Sistema',
-      order: 2,
+      order: 6,
     },
   ];
 
@@ -379,7 +616,7 @@ export async function initializeSchema(): Promise<void> {
       auditorRes.rows[0].id,
     ];
 
-    for (const modKey of ['mensajes', 'configuracion']) {
+    for (const modKey of activeModuleKeys) {
       await db.query(
         `INSERT INTO role_permissions (role_id, module_key, can_view, can_create, can_edit, can_delete)
          VALUES
@@ -388,7 +625,7 @@ export async function initializeSchema(): Promise<void> {
          ($3, $5, TRUE, TRUE, $6, FALSE),
          ($4, $5, TRUE, FALSE, FALSE, FALSE)
          ON CONFLICT (role_id, module_key) DO NOTHING`,
-        [rIds[0], rIds[1], rIds[2], rIds[3], modKey, modKey === 'mensajes']
+        [rIds[0], rIds[1], rIds[2], rIds[3], modKey, modKey !== 'configuracion']
       );
     }
   } else {
@@ -396,7 +633,7 @@ export async function initializeSchema(): Promise<void> {
     for (const r of existingRoles.rows) {
       const isSuper = r.is_system || r.slug === 'super-admin';
       const isAuditor = r.slug.includes('auditor');
-      for (const modKey of ['mensajes', 'configuracion']) {
+      for (const modKey of activeModuleKeys) {
         await db.query(
           `INSERT INTO role_permissions (role_id, module_key, can_view, can_create, can_edit, can_delete)
            VALUES ($1, $2, TRUE, $3, $4, $5)
@@ -490,6 +727,85 @@ export async function initializeSchema(): Promise<void> {
        ('catalogo', 'Enviar Imagen promocional + Catálogo', 'Aquí tienes nuestra tarjeta de presentación y resumen de servicios disponibles para entrega inmediata.', 'image', $1, 'Catalogo-Servicios.svg', 'image/svg+xml'),
        ('pagos', 'Cuentas Bancarias y Facturación', 'Puedes realizar el abono a nuestras cuentas corrientes corporativas (BCP / BBVA / Interbank). Una vez realizado, envíanos el comprobante por este medio para emitir tu factura electrónica.', 'none', '', '', '')`,
       [sampleImageSvg]
+    );
+  }
+
+  // Sembrar etapas por defecto del Pipeline CRM Kanban si está vacío
+  const stagesCheck = await db.query('SELECT COUNT(*) as count FROM crm_pipeline_stages');
+  if (Number(stagesCheck.rows[0]?.count ?? 0) === 0) {
+    await db.query(
+      `INSERT INTO crm_pipeline_stages (name, slug, color, sort_order) VALUES
+       ('Nuevo', 'new', '#64748b', 1),
+       ('En Conversación', 'in_discussion', '#f59e0b', 2),
+       ('Calificado', 'qualified', '#8b5cf6', 3),
+       ('Propuesta Enviada', 'proposal_sent', '#10b981', 4),
+       ('Ganado', 'won', '#0ea5e9', 5)`
+    );
+  }
+
+  // Sembrar flujo plantilla inicial de Chatbot Builder (inactivo por defecto para no interrumpir chats reales)
+  const botsCheck = await db.query('SELECT COUNT(*) as count FROM bot_flows');
+  if (Number(botsCheck.rows[0]?.count ?? 0) === 0) {
+    const defaultNodes = [
+      {
+        id: 'node_1',
+        type: 'bot_says',
+        label: 'Bienvenida Inicial',
+        text: 'Hola, bienvenido a nuestro canal de atención. ¿En qué podemos ayudarte hoy?\n\n1. Cotizaciones y Ventas\n2. Soporte Técnico\n3. Hablar con un asesor',
+      },
+      {
+        id: 'node_2',
+        type: 'customer_says',
+        label: 'Respuesta del Cliente',
+        variable: 'motivo_consulta',
+        placeholder: 'Espera respuesta del cliente...',
+      },
+      {
+        id: 'node_3',
+        type: 'decision_box',
+        label: 'Clasificar Intención',
+        variable: 'motivo_consulta',
+        condition: 'contains',
+        value: 'soporte',
+        true_action: 'create_ticket',
+        false_action: 'move_pipeline',
+      },
+      {
+        id: 'node_4',
+        type: 'create_ticket',
+        label: 'Crear Ticket de Soporte',
+        ticket_category: 'Soporte',
+        ticket_priority: 'medium',
+        ticket_subject: 'Consulta automática desde Bot',
+      },
+      {
+        id: 'node_5',
+        type: 'assign_agent',
+        label: 'Derivar a Asesor',
+        text: 'Hemos registrado tu solicitud y te estamos conectando con un especialista. En breve te responderemos.',
+        pause_bot: true,
+      },
+    ];
+    await db.query(
+      `INSERT INTO bot_flows (name, description, channel, trigger_type, trigger_keywords, is_active, nodes_json)
+       VALUES ($1, $2, 'all', 'keyword', $3::jsonb, false, $4::jsonb)`,
+      [
+        'Flujo de Bienvenida y Soporte',
+        'Saluda al cliente, captura su consulta, crea ticket automático si solicita soporte y deriva a un asesor humano.',
+        JSON.stringify(['hola', 'info', 'soporte', 'ayuda', 'precio']),
+        JSON.stringify(defaultNodes),
+      ]
+    );
+  }
+
+  // Sembrar encuestas CSAT/NPS/CES por defecto
+  const surveysCheck = await db.query('SELECT COUNT(*) as count FROM crm_surveys');
+  if (Number(surveysCheck.rows[0]?.count ?? 0) === 0) {
+    await db.query(
+      `INSERT INTO crm_surveys (title, type, question_text, is_active, trigger_on_close) VALUES
+       ('Satisfacción de Atención (CSAT)', 'csat', 'Del 1 al 10, ¿qué tan satisfecho estás con la atención recibida hoy?', true, false),
+       ('Recomendación de Marca (NPS)', 'nps', 'Del 0 al 10, ¿qué tan probable es que nos recomiendes a un colega?', true, false),
+       ('Facilidad de Resolución (CES)', 'ces', 'Del 1 al 10, ¿qué tan fácil fue resolver tu solicitud con nosotros?', true, false)`
     );
   }
 }

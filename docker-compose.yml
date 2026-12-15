@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nexus_crm}
+      POSTGRES_USER: ${POSTGRES_USER:-nexus}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cambiar_clave_segura}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nexus} -d ${POSTGRES_DB:-nexus_crm}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  crm:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-nexus}:${POSTGRES_PASSWORD:-cambiar_clave_segura}@postgres:5432/${POSTGRES_DB:-nexus_crm}
+      JWT_SECRET: ${JWT_SECRET:-cambia_este_secreto_por_cliente}
+      # Almacenamiento Cloudflare R2 (opcional por .env o inyectado desde Panel Maestro)
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_BUCKET_NAME: ${R2_BUCKET_NAME:-}
+      R2_PUBLIC_URL: ${R2_PUBLIC_URL:-}
+      R2_PREFIX: ${R2_PREFIX:-}
+      # Conexión en tiempo real con el Panel Maestro (app.midominio.com)
+      MASTER_PANEL_URL: ${MASTER_PANEL_URL:-}
+      MASTER_INSTANCE_KEY: ${MASTER_INSTANCE_KEY:-}
+      CRM_PUBLIC_URL: ${CRM_PUBLIC_URL:-}
+      # Actualizaciones desde GitHub
+      GITHUB_UPDATE_REPO: ${GITHUB_UPDATE_REPO:-gustavoturbo62-cmyk/CRM-NEXUS}
+      GITHUB_UPDATE_BRANCH: ${GITHUB_UPDATE_BRANCH:-main}
+    volumes:
+      - crm_data:/app/data
+
+volumes:
+  pgdata:
+  crm_data:
