@@ -9,6 +9,7 @@ import {
 } from './types';
 import {
   formatSystemCurrency,
+  getActiveSettings,
   showSystemToast,
   showSystemConfirmModal,
   showSystemFormModal,
@@ -633,6 +634,59 @@ function renderSingleMessageHtml(
           } else {
             meta = m.system_event_meta;
           }
+        }
+
+        if (m.system_event_type === 'bot_cta' && meta.cta_url) {
+          return `
+            <div class="chat-msg-row outgoing ${isLatest ? 'latest-target' : ''}" data-msg-id="${m.id}">
+              <div class="chat-msg-bubble" style="min-width:250px;max-width:360px;">
+                <div class="chat-msg-meta">
+                  <strong>${escapeHtml(m.sender_name || 'Bot CRM')}</strong>
+                  <span style="opacity:0.75;font-size:0.68rem;">Botón CTA</span>
+                </div>
+                ${meta.header ? `<div style="font-weight:800;font-size:0.84rem;margin-bottom:0.25rem;">${escapeHtml(meta.header)}</div>` : ''}
+                <div class="chat-msg-text">${renderFormattedMessageText(m.body || '')}</div>
+                ${meta.footer ? `<div style="font-size:0.72rem;opacity:0.75;margin-top:0.25rem;">${escapeHtml(meta.footer)}</div>` : ''}
+                <a href="${escapeHtml(meta.cta_url)}" target="_blank" rel="noopener noreferrer"
+                   style="margin-top:0.55rem;padding:0.52rem 0.85rem;border-radius:12px;background:rgba(255,255,255,0.18);border:1px solid rgba(255,255,255,0.28);color:inherit;text-decoration:none;font-size:0.82rem;font-weight:700;display:flex;align-items:center;justify-content:center;gap:0.4rem;">
+                  ${svgIcon('externalLink', 14)}
+                  <span>${escapeHtml(meta.cta_label || 'Abrir enlace')}</span>
+                </a>
+                <div class="chat-msg-footer" style="margin-top:0.35rem;">
+                  <span>${escapeHtml(m.time_label)}</span>
+                  ${renderDeliveryChecks(m.delivery_status, m.id)}
+                </div>
+              </div>
+            </div>
+          `;
+        }
+
+        if (m.system_event_type === 'bot_buttons' && Array.isArray(meta.buttons) && meta.buttons.length > 0) {
+          return `
+            <div class="chat-msg-row outgoing ${isLatest ? 'latest-target' : ''}" data-msg-id="${m.id}">
+              <div class="chat-msg-bubble" style="min-width:250px;max-width:360px;">
+                <div class="chat-msg-meta">
+                  <strong>${escapeHtml(m.sender_name || 'Bot CRM')}</strong>
+                  <span style="opacity:0.75;font-size:0.68rem;">Interactivo</span>
+                </div>
+                ${meta.header ? `<div style="font-weight:800;font-size:0.84rem;margin-bottom:0.25rem;">${escapeHtml(meta.header)}</div>` : ''}
+                <div class="chat-msg-text">${renderFormattedMessageText(m.body || '')}</div>
+                ${meta.footer ? `<div style="font-size:0.72rem;opacity:0.75;margin-top:0.25rem;">${escapeHtml(meta.footer)}</div>` : ''}
+                <div style="display:flex;flex-direction:column;gap:0.32rem;margin-top:0.5rem;">
+                  ${meta.buttons
+                    .map(
+                      (b: any) =>
+                        `<div style="padding:0.42rem 0.7rem;border-radius:11px;background:rgba(255,255,255,0.16);border:1px solid rgba(255,255,255,0.24);text-align:center;font-size:0.8rem;font-weight:700;">${escapeHtml(b.title || '')}</div>`
+                    )
+                    .join('')}
+                </div>
+                <div class="chat-msg-footer" style="margin-top:0.35rem;">
+                  <span>${escapeHtml(m.time_label)}</span>
+                  ${renderDeliveryChecks(m.delivery_status, m.id)}
+                </div>
+              </div>
+            </div>
+          `;
         }
 
         if (m.system_event_type === 'ticket_created' && meta.ticket_code) {
@@ -3364,10 +3418,12 @@ export function triggerNewMessageNotification(sender: string, body: string): voi
   playNotificationSound();
   if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
     try {
+      const activeSettings = getActiveSettings();
+      const notifIcon = activeSettings?.favicon_url || activeSettings?.pwa_logo_url || '/favicon.ico';
       new Notification(`Mensaje de ${sender}`, {
         body: body || 'Archivo multimedia o nota de voz recibida.',
-        icon: '/favicon.ico',
-        badge: '/favicon.ico',
+        icon: notifIcon,
+        badge: notifIcon,
         tag: 'crm-whatsapp-msg',
       });
     } catch {

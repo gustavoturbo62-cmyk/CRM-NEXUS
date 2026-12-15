@@ -203,6 +203,8 @@ async function dispatchBotOutboundMessage(
     media_type?: 'none' | 'image' | 'video' | 'audio' | 'document';
     media_url?: string;
     media_filename?: string;
+    system_event_type?: string;
+    system_event_meta?: Record<string, any>;
   }
 ): Promise<void> {
   const cleanText = text.trim();
@@ -254,8 +256,8 @@ async function dispatchBotOutboundMessage(
   const timeLabel = nowTimeLabel();
   const ins = await db.query(
     `INSERT INTO omnichannel_messages
-       (conversation_id, sender_type, sender_name, body, delivery_via, time_label, delivery_status, media_type, media_url, media_filename, wa_message_id)
-     VALUES ($1, 'chatbot', 'Bot CRM', $2, $3, $4, 'sent', $5, $6, $7, $8)
+       (conversation_id, sender_type, sender_name, body, delivery_via, time_label, delivery_status, media_type, media_url, media_filename, wa_message_id, system_event_type, system_event_meta)
+     VALUES ($1, 'chatbot', 'Bot CRM', $2, $3, $4, 'sent', $5, $6, $7, $8, $9, $10::jsonb)
      RETURNING *`,
     [
       conversation.id,
@@ -266,6 +268,8 @@ async function dispatchBotOutboundMessage(
       opts?.media_url || '',
       opts?.media_filename || '',
       botWaMsgId,
+      opts?.system_event_type || '',
+      JSON.stringify(opts?.system_event_meta || {}),
     ]
   );
 
@@ -489,20 +493,27 @@ export async function handleIncomingMessageForBot(
         btns.map((b, idx) => `${idx + 1}. ${b.title}`).join('\n') +
         (node.footer_text ? `\n\n_${node.footer_text}_` : '');
 
-      await dispatchBotOutboundMessage(conv, fallbackText, {
+      await dispatchBotOutboundMessage(conv, bodyText, {
+        system_event_type: 'bot_buttons',
+        system_event_meta: {
+          header: node.header_text || '',
+          footer: node.footer_text || '',
+          buttons: btns.map((b, idx) => ({
+            id: b.id || `btn_${idx + 1}`,
+            title: String(b.title || `Opción ${idx + 1}`).slice(0, 20),
+          })),
+        },
         octuviaPayload: {
           type: 'interactive',
           interactive: {
-            type: 'button',
+            type: 'buttons',
             ...(node.header_text ? { header: { type: 'text', text: node.header_text } } : {}),
-            body: { text: bodyText },
-            ...(node.footer_text ? { footer: { text: node.footer_text } } : {}),
-            action: {
-              buttons: btns.map((b, idx) => ({
-                type: 'reply',
-                reply: { id: b.id || `btn_${idx + 1}`, title: String(b.title || `Opción ${idx + 1}`).slice(0, 20) },
-              })),
-            },
+            body: bodyText,
+            ...(node.footer_text ? { footer: node.footer_text } : {}),
+            buttons: btns.map((b, idx) => ({
+              id: b.id || `btn_${idx + 1}`,
+              title: String(b.title || `Opción ${idx + 1}`).slice(0, 20),
+            })),
           },
         },
       });
@@ -511,28 +522,33 @@ export async function handleIncomingMessageForBot(
     } else if (node.type === 'interactive_list') {
       const bodyText = interpolateVars(node.text || 'Elige una opción de la lista:', vars, conv.contact_name);
       const rows = (node.buttons || []).slice(0, 10);
-      const fallbackText =
-        `${node.header_text ? `*${node.header_text}*\n` : ''}${bodyText}\n\n` +
-        rows.map((r, idx) => `${idx + 1}. ${r.title}${r.description ? ` — ${r.description}` : ''}`).join('\n') +
-        (node.footer_text ? `\n\n_${node.footer_text}_` : '');
 
-      await dispatchBotOutboundMessage(conv, fallbackText, {
+      await dispatchBotOutboundMessage(conv, bodyText, {
+        system_event_type: 'bot_buttons',
+        system_event_meta: {
+          header: node.header_text || '',
+          footer: node.footer_text || '',
+          buttons: rows.map((r, idx) => ({
+            id: r.id || `row_${idx + 1}`,
+            title: String(r.title || `Opción ${idx + 1}`).slice(0, 24),
+          })),
+        },
         octuviaPayload: {
           type: 'interactive',
           interactive: {
             type: 'list',
             ...(node.header_text ? { header: { type: 'text', text: node.header_text } } : {}),
-            body: { text: bodyText },
-            ...(node.footer_text ? { footer: { text: node.footer_text } } : {}),
-            action: {
-              button: String(node.list_button_label || 'Ver opciones').slice(0, 20),
+            body: bodyText,
+            ...(node.footer_text ? { footer: node.footer_text } : {}),
+            list: {
+              button_text: String(node.list_button_label || 'Ver opciones').slice(0, 20),
               sections: [
                 {
                   title: node.label || 'Opciones',
                   rows: rows.map((r, idx) => ({
                     id: r.id || `row_${idx + 1}`,
                     title: String(r.title || `Opción ${idx + 1}`).slice(0, 24),
-                    description: String(r.description || '').slice(0, 72),
+                    ...(r.description ? { description: String(r.description).slice(0, 72) } : {}),
                   })),
                 },
               ],
@@ -546,17 +562,24 @@ export async function handleIncomingMessageForBot(
       const bodyText = interpolateVars(node.text || 'Abre el siguiente enlace:', vars, conv.contact_name);
       const url = interpolateVars(node.cta_url || '', vars, conv.contact_name);
       const label = node.cta_label || 'Abrir enlace';
-      await dispatchBotOutboundMessage(conv, `${bodyText}\n\n${label}: ${url}`, {
+      await dispatchBotOutboundMessage(conv, bodyText, {
+        system_event_type: 'bot_cta',
+        system_event_meta: {
+          header: node.header_text || '',
+          footer: node.footer_text || '',
+          cta_label: label,
+          cta_url: url,
+        },
         octuviaPayload: {
           type: 'interactive',
           interactive: {
             type: 'cta_url',
             ...(node.header_text ? { header: { type: 'text', text: node.header_text } } : {}),
-            body: { text: bodyText },
-            ...(node.footer_text ? { footer: { text: node.footer_text } } : {}),
-            action: {
-              name: 'cta_url',
-              parameters: { display_text: label, url },
+            body: bodyText,
+            ...(node.footer_text ? { footer: node.footer_text } : {}),
+            cta_url: {
+              display_text: label,
+              url,
             },
           },
         },
