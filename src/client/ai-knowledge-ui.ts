@@ -33,6 +33,7 @@ export interface AiBotWorkspaceState {
   selectedKbId: number | null;
   selectedAgentId: number | null;
   docSourceTab: 'text' | 'faq' | 'file' | 'url';
+  createKbDocType: 'none' | 'text' | 'faq' | 'file' | 'url';
   ragTestQuery: string;
   ragTestResults: RetrievedChunkView[];
   ragSearching: boolean;
@@ -56,6 +57,7 @@ export function createInitialAiBotWorkspaceState(): AiBotWorkspaceState {
     selectedKbId: null,
     selectedAgentId: null,
     docSourceTab: 'text',
+    createKbDocType: 'none',
     ragTestQuery: '',
     ragTestResults: [],
     ragSearching: false,
@@ -427,10 +429,139 @@ export function renderKnowledgeBaseTabHtml(ai: AiBotWorkspaceState): string {
   `;
 }
 
+export function renderCreateKnowledgeBaseTabHtml(ai: AiBotWorkspaceState): string {
+  const dt = ai.createKbDocType || 'none';
+  return `
+    <div style="display:flex;flex-direction:column;gap:1rem;max-width:920px;">
+      <div class="crm-widget" style="padding:1.1rem 1.25rem;border-radius:var(--radius-xl);display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:0.7rem;">
+          <span class="wa-mode-icon" style="background:color-mix(in srgb, var(--widget-accent) 16%, transparent);color:var(--widget-accent);">
+            ${svgIcon('plus', 18)}
+          </span>
+          <div>
+            <strong style="font-size:1rem;">Crear Nueva Base de Conocimientos</strong>
+            <p class="text-muted" style="margin:0;font-size:0.8rem;">
+              Define el nombre, alcance y opcionalmente carga tu primer documento (Texto, FAQ, PDF/TXT/MD/CSV o URL) para que el Agente IA pueda consultarlo al instante.
+            </p>
+          </div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-create-kb-back">
+          ${svgIcon('arrowLeft', 14)}
+          <span>Ver Bases Existentes (${ai.bases.length})</span>
+        </button>
+      </div>
+
+      <form id="create-kb-full-form" class="crm-widget" style="padding:1.25rem;border-radius:var(--radius-xl);display:flex;flex-direction:column;gap:1rem;">
+        <div class="crm-grid-2" style="gap:0.85rem;">
+          <div>
+            <label class="form-label" for="new-kb-name">Nombre de la Base de Conocimientos</label>
+            <input type="text" id="new-kb-name" class="form-control" placeholder="Ej. Catálogo de Productos y Precios 2026" required />
+          </div>
+          <div style="display:flex;align-items:flex-end;padding-bottom:0.35rem;">
+            <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.84rem;cursor:pointer;">
+              <input type="checkbox" id="new-kb-active" checked />
+              <strong>Activar esta base inmediatamente para el Agente IA</strong>
+            </label>
+          </div>
+        </div>
+
+        <div>
+          <label class="form-label" for="new-kb-desc">Descripción y Alcance</label>
+          <textarea id="new-kb-desc" class="form-control" rows="2" placeholder="Ej. Contiene tarifas vigentes, tiempos de entrega, garantías y preguntas frecuentes de ventas."></textarea>
+        </div>
+
+        <div style="border-top:1px solid var(--widget-border);padding-top:0.9rem;display:flex;flex-direction:column;gap:0.75rem;">
+          <div>
+            <strong style="font-size:0.9rem;">Contenido Inicial (Opcional)</strong>
+            <p class="text-muted" style="margin:0.15rem 0 0;font-size:0.77rem;">
+              Puedes crear la base vacía o indexar tu primer documento ahora mismo.
+            </p>
+          </div>
+
+          <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm ${dt === 'none' ? 'btn-primary' : 'btn-secondary'} js-new-kb-doctype" data-dt="none">Solo crear base</button>
+            <button type="button" class="btn btn-sm ${dt === 'text' ? 'btn-primary' : 'btn-secondary'} js-new-kb-doctype" data-dt="text">${svgIcon('fileText', 13)}<span>Texto Libre</span></button>
+            <button type="button" class="btn btn-sm ${dt === 'faq' ? 'btn-primary' : 'btn-secondary'} js-new-kb-doctype" data-dt="faq">${svgIcon('messageSquare', 13)}<span>FAQ</span></button>
+            <button type="button" class="btn btn-sm ${dt === 'file' ? 'btn-primary' : 'btn-secondary'} js-new-kb-doctype" data-dt="file">${svgIcon('uploadCloud', 13)}<span>PDF / TXT / MD / CSV</span></button>
+            <button type="button" class="btn btn-sm ${dt === 'url' ? 'btn-primary' : 'btn-secondary'} js-new-kb-doctype" data-dt="url">${svgIcon('link', 13)}<span>URL Web</span></button>
+          </div>
+
+          ${
+            dt === 'text'
+              ? `
+                <div>
+                  <label class="form-label" for="new-kb-doc-title">Título del Documento Inicial</label>
+                  <input type="text" id="new-kb-doc-title" class="form-control" placeholder="Ej. Información de la Empresa" required />
+                </div>
+                <div>
+                  <label class="form-label" for="new-kb-doc-content">Contenido</label>
+                  <textarea id="new-kb-doc-content" class="form-control" rows="5" placeholder="Pega aquí la información que la IA debe conocer..." required></textarea>
+                </div>
+              `
+              : dt === 'faq'
+              ? `
+                <div>
+                  <label class="form-label" for="new-kb-faq-q">Pregunta Frecuente</label>
+                  <input type="text" id="new-kb-faq-q" class="form-control" placeholder="Ej. ¿Qué servicios ofrecen y cuáles son los precios?" required />
+                </div>
+                <div>
+                  <label class="form-label" for="new-kb-faq-a">Respuesta Oficial</label>
+                  <textarea id="new-kb-faq-a" class="form-control" rows="4" placeholder="Escribe la respuesta exacta que debe dar el asistente..." required></textarea>
+                </div>
+              `
+              : dt === 'file'
+              ? `
+                <div class="crm-grid-2" style="gap:0.75rem;">
+                  <div>
+                    <label class="form-label" for="new-kb-file-title">Título (opcional)</label>
+                    <input type="text" id="new-kb-file-title" class="form-control" placeholder="Ej. Manual Comercial PDF" />
+                  </div>
+                  <div>
+                    <label class="form-label" for="new-kb-file-input">Archivo PDF, TXT, MD o CSV</label>
+                    <input type="file" id="new-kb-file-input" class="form-control" accept=".pdf,.txt,.md,.csv,application/pdf,text/plain,text/markdown,text/csv" required />
+                  </div>
+                </div>
+              `
+              : dt === 'url'
+              ? `
+                <div class="crm-grid-2" style="gap:0.75rem;">
+                  <div>
+                    <label class="form-label" for="new-kb-url-title">Título (opcional)</label>
+                    <input type="text" id="new-kb-url-title" class="form-control" placeholder="Ej. Sitio Web Oficial" />
+                  </div>
+                  <div>
+                    <label class="form-label" for="new-kb-url-input">URL Pública</label>
+                    <input type="url" id="new-kb-url-input" class="form-control" placeholder="https://tuempresa.com" required />
+                  </div>
+                </div>
+              `
+              : ''
+          }
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;gap:0.5rem;padding-top:0.5rem;border-top:1px solid var(--widget-border);">
+          <button type="submit" class="btn btn-primary" id="btn-create-kb-submit">
+            ${svgIcon('save', 15)}
+            <span>${dt === 'none' ? 'Crear Base de Conocimientos' : 'Crear Base e Indexar Documento'}</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  `;
+}
+
 export function renderAiAgentTabHtml(ai: AiBotWorkspaceState): string {
   const agent = ai.agents.find((a) => a.id === ai.selectedAgentId) || ai.agents[0] || null;
   const linkedKbIds = agent ? parseNumArray(agent.kb_ids_json) : [];
   const handoffKeywords = agent ? parseStrArray(agent.handoff_keywords_json).join(', ') : '';
+  const doRules = agent ? parseStrArray(agent.do_rules_json) : [];
+  const dontRules = agent ? parseStrArray(agent.dont_rules_json) : [];
+
+  const renderRuleRow = (text: string, listType: 'do' | 'dont') =>
+    `<div class="js-ai-rule-row" data-rule-type="${listType}" data-rule-text="${escapeHtml(text)}" style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;padding:0.42rem 0.65rem;border-radius:10px;border:1px solid var(--widget-border);background:var(--widget-bg);font-size:0.79rem;">
+      <span style="flex:1;line-height:1.35;">${escapeHtml(text)}</span>
+      <button type="button" class="btn-icon-circle js-remove-ai-rule" aria-label="Quitar regla" style="width:24px;height:24px;flex-shrink:0;">${svgIcon('close', 12)}</button>
+    </div>`;
 
   return `
     <div style="display:flex;flex-direction:column;gap:1rem;">
@@ -522,9 +653,52 @@ export function renderAiAgentTabHtml(ai: AiBotWorkspaceState): string {
 
                   <div>
                     <label class="form-label" for="ai-ag-prompt">Instrucciones del Sistema (System Prompt)</label>
-                    <textarea id="ai-ag-prompt" class="form-control" rows="4" placeholder="Define el rol, límites, estilo y reglas de negocio del asistente...">${escapeHtml(
+                    <textarea id="ai-ag-prompt" class="form-control" rows="3" placeholder="Define el rol, límites, estilo y reglas de negocio del asistente...">${escapeHtml(
                       agent.system_prompt
                     )}</textarea>
+                  </div>
+
+                  <!-- Condiciones: Qué DEBE hacer y Qué NO debe hacer -->
+                  <div class="crm-grid-2" style="gap:0.75rem;align-items:start;">
+                    <!-- Qué DEBE hacer -->
+                    <div style="padding:0.8rem;border-radius:14px;border:1px solid color-mix(in srgb, #10b981 35%, var(--widget-border));background:color-mix(in srgb, #10b981 5%, var(--widget-bg));display:flex;flex-direction:column;gap:0.55rem;">
+                      <div style="display:flex;align-items:center;gap:0.4rem;">
+                        <span style="color:#10b981;display:inline-flex;">${svgIcon('checkCircle', 15)}</span>
+                        <strong style="font-size:0.84rem;">Qué DEBE hacer</strong>
+                      </div>
+                      <div id="ai-do-rules-list" style="display:flex;flex-direction:column;gap:0.4rem;">
+                        ${doRules.map((r) => renderRuleRow(r, 'do')).join('')}
+                      </div>
+                      <div style="display:flex;gap:0.35rem;">
+                        <input type="text" id="ai-do-rule-input" class="form-control" style="font-size:0.78rem;padding:0.4rem 0.6rem;" placeholder="Ej. Saludar cordialmente y pedir nombre" />
+                        <button type="button" class="btn btn-secondary btn-sm" id="btn-add-do-rule" style="white-space:nowrap;">${svgIcon('plus', 13)}<span>Agregar</span></button>
+                      </div>
+                      <div style="display:flex;flex-wrap:wrap;gap:0.3rem;">
+                        <button type="button" class="badge badge-neutral js-preset-rule" data-rule-type="do" data-rule-text="Responder en máximo 3 párrafos cortos y claros" style="cursor:pointer;border:none;font-size:0.68rem;">+ Respuestas breves</button>
+                        <button type="button" class="badge badge-neutral js-preset-rule" data-rule-type="do" data-rule-text="Pedir nombre y correo cuando el cliente solicite cotización" style="cursor:pointer;border:none;font-size:0.68rem;">+ Capturar datos</button>
+                        <button type="button" class="badge badge-neutral js-preset-rule" data-rule-type="do" data-rule-text="Confirmar si el cliente tiene alguna otra duda antes de despedirse" style="cursor:pointer;border:none;font-size:0.68rem;">+ Cierre cordial</button>
+                      </div>
+                    </div>
+
+                    <!-- Qué NO debe hacer -->
+                    <div style="padding:0.8rem;border-radius:14px;border:1px solid color-mix(in srgb, #ef4444 35%, var(--widget-border));background:color-mix(in srgb, #ef4444 5%, var(--widget-bg));display:flex;flex-direction:column;gap:0.55rem;">
+                      <div style="display:flex;align-items:center;gap:0.4rem;">
+                        <span style="color:#ef4444;display:inline-flex;">${svgIcon('xCircle', 15)}</span>
+                        <strong style="font-size:0.84rem;">Qué NO debe hacer</strong>
+                      </div>
+                      <div id="ai-dont-rules-list" style="display:flex;flex-direction:column;gap:0.4rem;">
+                        ${dontRules.map((r) => renderRuleRow(r, 'dont')).join('')}
+                      </div>
+                      <div style="display:flex;gap:0.35rem;">
+                        <input type="text" id="ai-dont-rule-input" class="form-control" style="font-size:0.78rem;padding:0.4rem 0.6rem;" placeholder="Ej. No inventar precios ni descuentos" />
+                        <button type="button" class="btn btn-secondary btn-sm" id="btn-add-dont-rule" style="white-space:nowrap;">${svgIcon('plus', 13)}<span>Agregar</span></button>
+                      </div>
+                      <div style="display:flex;flex-wrap:wrap;gap:0.3rem;">
+                        <button type="button" class="badge badge-neutral js-preset-rule" data-rule-type="dont" data-rule-text="No inventar precios, fechas ni promociones fuera de la Base de Conocimientos" style="cursor:pointer;border:none;font-size:0.68rem;">+ No inventar precios</button>
+                        <button type="button" class="badge badge-neutral js-preset-rule" data-rule-type="dont" data-rule-text="No hablar ni opinar sobre empresas de la competencia" style="cursor:pointer;border:none;font-size:0.68rem;">+ No mencionar competencia</button>
+                        <button type="button" class="badge badge-neutral js-preset-rule" data-rule-type="dont" data-rule-text="No prometer entregas ni reembolsos sin validación de un asesor" style="cursor:pointer;border:none;font-size:0.68rem;">+ No prometer reembolsos</button>
+                      </div>
+                    </div>
                   </div>
 
                   <div>
@@ -593,50 +767,38 @@ export function renderAiAgentTabHtml(ai: AiBotWorkspaceState): string {
             </button>
           </div>
 
-          <div id="ai-sim-chat-log" style="flex:1;min-height:300px;max-height:440px;overflow-y:auto;display:flex;flex-direction:column;gap:0.6rem;padding:0.7rem;border-radius:14px;border:1px solid var(--widget-border);background:color-mix(in srgb, var(--widget-bg) 85%, transparent);">
+          <div id="ai-sim-chat-log" style="flex:1;min-height:320px;max-height:480px;overflow-y:auto;display:flex;flex-direction:column;gap:0.55rem;padding:0.85rem;border-radius:14px;border:1px solid var(--widget-border);background:color-mix(in srgb, var(--widget-bg) 85%, transparent);">
             ${
               ai.simMessages.length === 0
-                ? `<div class="text-muted" style="text-align:center;margin:auto;font-size:0.8rem;max-width:260px;">
-                    Escribe un mensaje abajo para conversar con tu Agente IA y ver qué fragmentos de tu Base de Conocimientos utiliza.
-                  </div>`
+                ? `<div class="text-muted" style="text-align:center;margin:auto;font-size:0.8rem;max-width:260px;">Escribe un mensaje abajo para conversar con tu Agente IA y ver qué fragmentos de tu Base de Conocimientos utiliza.</div>`
                 : ai.simMessages
-                    .map(
-                      (m) => `
-                      <div style="align-self:${m.role === 'user' ? 'flex-end' : 'flex-start'};max-width:90%;padding:0.6rem 0.8rem;border-radius:14px;font-size:0.82rem;line-height:1.45;white-space:pre-wrap;${
-                        m.role === 'user'
-                          ? 'background:var(--btn-bg);color:var(--btn-text);'
-                          : 'background:var(--widget-bg);border:1px solid var(--widget-border);'
-                      }">
-                        <div>${escapeHtml(m.content)}</div>
-                        ${
-                          m.handoffTriggered
-                            ? `<div style="margin-top:0.4rem;"><span class="badge badge-warning" style="font-size:0.66rem;">Derivación a Asesor Humano activada</span></div>`
-                            : ''
-                        }
-                        ${
-                          m.role === 'assistant' && m.citations && m.citations.length > 0
-                            ? `<details style="margin-top:0.45rem;font-size:0.72rem;" class="text-muted">
-                                <summary style="cursor:pointer;">Fuentes usadas (${m.citations.length})${
-                                m.latencyMs ? ` • ${m.latencyMs} ms` : ''
-                              }</summary>
-                                <div style="display:flex;flex-direction:column;gap:0.3rem;margin-top:0.35rem;">
-                                  ${m.citations
-                                    .map(
-                                      (c) =>
-                                        `<div style="padding:0.35rem 0.5rem;border-radius:8px;border:1px solid var(--widget-border);"><strong>${escapeHtml(
-                                          c.documentTitle
-                                        )}</strong> (${(c.score * 100).toFixed(0)}%): ${escapeHtml(
-                                          c.content.slice(0, 140)
-                                        )}${c.content.length > 140 ? '...' : ''}</div>`
-                                    )
-                                    .join('')}
-                                </div>
-                              </details>`
-                            : ''
-                        }
-                      </div>
-                    `
-                    )
+                    .map((m) => {
+                      const isUser = m.role === 'user';
+                      const bubbleStyle = isUser
+                        ? 'align-self:flex-end;width:fit-content;max-width:82%;padding:0.55rem 0.85rem;border-radius:16px 16px 4px 16px;font-size:0.83rem;line-height:1.45;background:var(--btn-bg);color:var(--btn-text);box-shadow:0 2px 6px rgba(0,0,0,0.08);'
+                        : 'align-self:flex-start;width:fit-content;max-width:85%;padding:0.55rem 0.85rem;border-radius:16px 16px 16px 4px;font-size:0.83rem;line-height:1.45;background:var(--widget-bg);border:1px solid var(--widget-border);box-shadow:0 2px 6px rgba(0,0,0,0.04);';
+                      const handoffHtml = m.handoffTriggered
+                        ? `<div style="margin-top:0.4rem;"><span class="badge badge-warning" style="font-size:0.66rem;">Derivación a Asesor Humano activada</span></div>`
+                        : '';
+                      const citationsHtml =
+                        !isUser && m.citations && m.citations.length > 0
+                          ? `<details style="margin-top:0.4rem;font-size:0.72rem;" class="text-muted"><summary style="cursor:pointer;">Fuentes usadas (${m.citations.length})${
+                              m.latencyMs ? ` • ${m.latencyMs} ms` : ''
+                            }</summary><div style="display:flex;flex-direction:column;gap:0.3rem;margin-top:0.35rem;">${m.citations
+                              .map(
+                                (c) =>
+                                  `<div style="padding:0.35rem 0.5rem;border-radius:8px;border:1px solid var(--widget-border);"><strong>${escapeHtml(
+                                    c.documentTitle
+                                  )}</strong> (${(c.score * 100).toFixed(0)}%): ${escapeHtml(
+                                    c.content.slice(0, 140)
+                                  )}${c.content.length > 140 ? '...' : ''}</div>`
+                              )
+                              .join('')}</div></details>`
+                          : '';
+                      return `<div style="${bubbleStyle}"><div style="white-space:pre-wrap;word-break:break-word;">${escapeHtml(
+                        m.content
+                      )}</div>${handoffHtml}${citationsHtml}</div>`;
+                    })
                     .join('')
             }
           </div>
@@ -659,7 +821,8 @@ export function renderAiAgentTabHtml(ai: AiBotWorkspaceState): string {
 export function bindAiKnowledgeAndAgentEvents(
   ai: AiBotWorkspaceState,
   apiFetch: <T>(url: string, init?: RequestInit) => Promise<T>,
-  rerender: () => void
+  rerender: () => void,
+  onSwitchTab?: (tab: 'flows' | 'knowledge' | 'create-knowledge' | 'ai-agent') => void
 ): void {
   // Seleccionar Base de Conocimientos
   document.querySelectorAll('.js-select-kb').forEach((el) => {
@@ -672,22 +835,108 @@ export function bindAiKnowledgeAndAgentEvents(
     });
   });
 
-  // Crear nueva Base de Conocimientos
-  document.getElementById('btn-kb-new-base')?.addEventListener('click', async () => {
-    const name = window.prompt('Nombre de la nueva Base de Conocimientos (ej. Catálogo y Precios):');
-    if (!name || !name.trim()) return;
-    const description = window.prompt('Descripción breve (opcional):') || '';
+  // Botón "+ Nueva Base" → abre la pestaña dedicada "Crear Base de Conocimientos"
+  document.getElementById('btn-kb-new-base')?.addEventListener('click', () => {
+    if (onSwitchTab) {
+      onSwitchTab('create-knowledge');
+    }
+  });
+
+  // Volver desde "Crear Base de Conocimientos" a la lista
+  document.getElementById('btn-create-kb-back')?.addEventListener('click', () => {
+    if (onSwitchTab) {
+      onSwitchTab('knowledge');
+    }
+  });
+
+  // Selector de documento inicial en pestaña "Crear Base de Conocimientos"
+  document.querySelectorAll('.js-new-kb-doctype').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const dt = btn.getAttribute('data-dt') as AiBotWorkspaceState['createKbDocType'];
+      if (dt) {
+        ai.createKbDocType = dt;
+        rerender();
+      }
+    });
+  });
+
+  // Envío del formulario completo de "Crear Base de Conocimientos"
+  document.getElementById('create-kb-full-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const submitBtn = document.getElementById('btn-create-kb-submit') as HTMLButtonElement | null;
+    if (submitBtn) submitBtn.disabled = true;
+
     try {
+      const name = (document.getElementById('new-kb-name') as HTMLInputElement | null)?.value.trim() || '';
+      const description = (document.getElementById('new-kb-desc') as HTMLTextAreaElement | null)?.value.trim() || '';
+      const is_active = Boolean((document.getElementById('new-kb-active') as HTMLInputElement | null)?.checked);
+      if (!name) throw new Error('Ingresa el nombre de la Base de Conocimientos.');
+
       const res = await apiFetch<{ base: AiKnowledgeBaseItem }>('/api/knowledge/bases', {
         method: 'POST',
-        body: JSON.stringify({ name: name.trim(), description: description.trim(), is_active: true }),
+        body: JSON.stringify({ name, description, is_active }),
       });
+
+      const newKbId = res.base.id;
+      const dt = ai.createKbDocType || 'none';
+      if (dt !== 'none') {
+        const docBody: Record<string, any> = { kb_id: newKbId, source_type: dt };
+        if (dt === 'text') {
+          docBody.title = (document.getElementById('new-kb-doc-title') as HTMLInputElement | null)?.value.trim() || '';
+          docBody.raw_content =
+            (document.getElementById('new-kb-doc-content') as HTMLTextAreaElement | null)?.value.trim() || '';
+        } else if (dt === 'faq') {
+          docBody.faq_question =
+            (document.getElementById('new-kb-faq-q') as HTMLInputElement | null)?.value.trim() || '';
+          docBody.faq_answer =
+            (document.getElementById('new-kb-faq-a') as HTMLTextAreaElement | null)?.value.trim() || '';
+          docBody.title = docBody.faq_question;
+        } else if (dt === 'file') {
+          const fileInput = document.getElementById('new-kb-file-input') as HTMLInputElement | null;
+          const file = fileInput?.files?.[0];
+          if (!file) throw new Error('Selecciona un archivo PDF, TXT, MD o CSV.');
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(new Error('No se pudo leer el archivo.'));
+            reader.readAsDataURL(file);
+          });
+          docBody.title =
+            (document.getElementById('new-kb-file-title') as HTMLInputElement | null)?.value.trim() || file.name;
+          docBody.file_name = file.name;
+          docBody.file_mime = file.type;
+          docBody.file_data_url = dataUrl;
+        } else if (dt === 'url') {
+          docBody.title = (document.getElementById('new-kb-url-title') as HTMLInputElement | null)?.value.trim() || '';
+          docBody.source_url =
+            (document.getElementById('new-kb-url-input') as HTMLInputElement | null)?.value.trim() || '';
+        }
+
+        await apiFetch('/api/knowledge/documents', {
+          method: 'POST',
+          body: JSON.stringify(docBody),
+        });
+      }
+
+      ai.createKbDocType = 'none';
       await loadAiKnowledgeAndAgents(ai, apiFetch);
-      ai.selectedKbId = res.base.id;
-      showSystemToast('Base Creada', `Se creó "${res.base.name}".`, 'success');
-      rerender();
+      ai.selectedKbId = newKbId;
+      showSystemToast(
+        'Base de Conocimientos Creada',
+        dt === 'none'
+          ? `Se creó "${res.base.name}". Ya puedes agregarle documentos.`
+          : `Se creó "${res.base.name}" y se indexó su documento inicial.`,
+        'success'
+      );
+      if (onSwitchTab) {
+        onSwitchTab('knowledge');
+      } else {
+        rerender();
+      }
     } catch (err) {
-      showSystemToast('Error creando base', (err as Error).message, 'danger');
+      showSystemToast('Error creando Base de Conocimientos', (err as Error).message, 'danger');
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -904,6 +1153,64 @@ export function bindAiKnowledgeAndAgentEvents(
     }
   });
 
+  // Gestión interactiva en vivo de reglas "Qué DEBE hacer" y "Qué NO debe hacer"
+  const appendRuleDom = (listType: 'do' | 'dont', rawText: string) => {
+    const text = rawText.trim();
+    if (!text) return;
+    const listEl = document.getElementById(listType === 'do' ? 'ai-do-rules-list' : 'ai-dont-rules-list');
+    if (!listEl) return;
+    const existing = Array.from(listEl.querySelectorAll<HTMLElement>('.js-ai-rule-row')).some(
+      (el) => (el.getAttribute('data-rule-text') || '').toLowerCase() === text.toLowerCase()
+    );
+    if (existing) return;
+    const row = document.createElement('div');
+    row.className = 'js-ai-rule-row';
+    row.setAttribute('data-rule-type', listType);
+    row.setAttribute('data-rule-text', text);
+    row.style.cssText =
+      'display:flex;align-items:center;justify-content:space-between;gap:0.5rem;padding:0.42rem 0.65rem;border-radius:10px;border:1px solid var(--widget-border);background:var(--widget-bg);font-size:0.79rem;';
+    row.innerHTML = `<span style="flex:1;line-height:1.35;">${escapeHtml(
+      text
+    )}</span><button type="button" class="btn-icon-circle js-remove-ai-rule" aria-label="Quitar regla" style="width:24px;height:24px;flex-shrink:0;">${svgIcon(
+      'close',
+      12
+    )}</button>`;
+    row.querySelector('.js-remove-ai-rule')?.addEventListener('click', () => row.remove());
+    listEl.appendChild(row);
+  };
+
+  document.querySelectorAll('.js-remove-ai-rule').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      btn.closest('.js-ai-rule-row')?.remove();
+    });
+  });
+
+  document.getElementById('btn-add-do-rule')?.addEventListener('click', () => {
+    const inp = document.getElementById('ai-do-rule-input') as HTMLInputElement | null;
+    if (inp && inp.value.trim()) {
+      appendRuleDom('do', inp.value);
+      inp.value = '';
+      inp.focus();
+    }
+  });
+
+  document.getElementById('btn-add-dont-rule')?.addEventListener('click', () => {
+    const inp = document.getElementById('ai-dont-rule-input') as HTMLInputElement | null;
+    if (inp && inp.value.trim()) {
+      appendRuleDom('dont', inp.value);
+      inp.value = '';
+      inp.focus();
+    }
+  });
+
+  document.querySelectorAll('.js-preset-rule').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const type = (btn.getAttribute('data-rule-type') === 'dont' ? 'dont' : 'do') as 'do' | 'dont';
+      const txt = btn.getAttribute('data-rule-text') || '';
+      appendRuleDom(type, txt);
+    });
+  });
+
   // Guardar Agente IA
   document.getElementById('ai-agent-form')?.addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -912,6 +1219,16 @@ export function bindAiKnowledgeAndAgentEvents(
     document.querySelectorAll<HTMLInputElement>('.js-ai-ag-kb-check:checked').forEach((chk) => {
       const n = Number(chk.value);
       if (n > 0) kbIds.push(n);
+    });
+    const doRules: string[] = [];
+    document.querySelectorAll<HTMLElement>('#ai-do-rules-list .js-ai-rule-row').forEach((el) => {
+      const t = (el.getAttribute('data-rule-text') || '').trim();
+      if (t) doRules.push(t);
+    });
+    const dontRules: string[] = [];
+    document.querySelectorAll<HTMLElement>('#ai-dont-rules-list .js-ai-rule-row').forEach((el) => {
+      const t = (el.getAttribute('data-rule-text') || '').trim();
+      if (t) dontRules.push(t);
     });
     const kwRaw = (document.getElementById('ai-ag-handoff-kw') as HTMLInputElement | null)?.value || '';
     const handoffKeywords = kwRaw
@@ -929,6 +1246,8 @@ export function bindAiKnowledgeAndAgentEvents(
           history_window: Number((document.getElementById('ai-ag-history') as HTMLInputElement | null)?.value || 12),
           system_prompt: (document.getElementById('ai-ag-prompt') as HTMLTextAreaElement | null)?.value.trim() || '',
           kb_ids_json: kbIds,
+          do_rules_json: doRules,
+          dont_rules_json: dontRules,
           handoff_keywords_json: handoffKeywords,
           fallback_message: (document.getElementById('ai-ag-fallback') as HTMLInputElement | null)?.value.trim() || '',
           is_active: Boolean((document.getElementById('ai-ag-active') as HTMLInputElement | null)?.checked),
@@ -938,7 +1257,7 @@ export function bindAiKnowledgeAndAgentEvents(
         }),
       });
       await loadAiKnowledgeAndAgents(ai, apiFetch);
-      showSystemToast('Agente IA Guardado', 'La configuración conversacional ha sido actualizada.', 'success');
+      showSystemToast('Agente IA Guardado', 'La configuración y reglas conversacionales han sido actualizadas.', 'success');
       rerender();
     } catch (err) {
       showSystemToast('Error guardando agente', (err as Error).message, 'danger');

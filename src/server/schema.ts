@@ -505,9 +505,14 @@ export async function initializeSchema(): Promise<void> {
       handoff_keywords_json JSONB NOT NULL DEFAULT '["asesor","humano","agente","persona","llamar","reclamo"]'::jsonb,
       auto_handoff_enabled BOOLEAN NOT NULL DEFAULT true,
       auto_ticket_enabled BOOLEAN NOT NULL DEFAULT false,
+      do_rules_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      dont_rules_json JSONB NOT NULL DEFAULT '[]'::jsonb,
       created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+
+    ALTER TABLE ai_bot_agents ADD COLUMN IF NOT EXISTS do_rules_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+    ALTER TABLE ai_bot_agents ADD COLUMN IF NOT EXISTS dont_rules_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 
     -- Índices críticos para rendimiento y deduplicación atómica
     CREATE INDEX IF NOT EXISTS idx_ai_kb_docs_kb_id ON ai_knowledge_documents(kb_id);

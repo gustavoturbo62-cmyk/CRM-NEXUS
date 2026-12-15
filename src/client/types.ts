@@ -451,6 +451,8 @@ export interface AiBotAgentItem {
   handoff_keywords_json: string[] | string;
   auto_handoff_enabled: boolean;
   auto_ticket_enabled: boolean;
+  do_rules_json?: string[] | string;
+  dont_rules_json?: string[] | string;
   created_at?: string;
   updated_at?: string;
 }

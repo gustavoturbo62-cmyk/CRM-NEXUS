@@ -1095,8 +1095,8 @@ crmRouter.post('/api/ai-agents', requireAuth, async (req: AuthenticatedRequest, 
     }
     const ins = await db.query(
       `INSERT INTO ai_bot_agents
-         (name, description, is_active, channel, system_prompt, tone, kb_ids_json, history_window, fallback_message, handoff_keywords_json, auto_handoff_enabled, auto_ticket_enabled)
-       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10::jsonb, $11, $12)
+         (name, description, is_active, channel, system_prompt, tone, kb_ids_json, history_window, fallback_message, handoff_keywords_json, auto_handoff_enabled, auto_ticket_enabled, do_rules_json, dont_rules_json)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10::jsonb, $11, $12, $13::jsonb, $14::jsonb)
        RETURNING *`,
       [
         String(b.name).trim().slice(0, 160),
@@ -1118,6 +1118,8 @@ crmRouter.post('/api/ai-agents', requireAuth, async (req: AuthenticatedRequest, 
         ),
         b.auto_handoff_enabled !== undefined ? Boolean(b.auto_handoff_enabled) : true,
         Boolean(b.auto_ticket_enabled),
+        JSON.stringify(Array.isArray(b.do_rules_json) ? b.do_rules_json.map((x: any) => String(x || '').trim()).filter(Boolean) : []),
+        JSON.stringify(Array.isArray(b.dont_rules_json) ? b.dont_rules_json.map((x: any) => String(x || '').trim()).filter(Boolean) : []),
       ]
     );
     res.status(201).json({ agent: ins.rows[0] });
@@ -1144,8 +1146,10 @@ crmRouter.put('/api/ai-agents/:id', requireAuth, async (req: AuthenticatedReques
            handoff_keywords_json = COALESCE($10::jsonb, handoff_keywords_json),
            auto_handoff_enabled = COALESCE($11, auto_handoff_enabled),
            auto_ticket_enabled = COALESCE($12, auto_ticket_enabled),
+           do_rules_json = COALESCE($13::jsonb, do_rules_json),
+           dont_rules_json = COALESCE($14::jsonb, dont_rules_json),
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = $13
+       WHERE id = $15
        RETURNING *`,
       [
         b.name !== undefined ? String(b.name).trim().slice(0, 160) : null,
@@ -1160,6 +1164,12 @@ crmRouter.put('/api/ai-agents/:id', requireAuth, async (req: AuthenticatedReques
         Array.isArray(b.handoff_keywords_json) ? JSON.stringify(b.handoff_keywords_json) : null,
         typeof b.auto_handoff_enabled === 'boolean' ? b.auto_handoff_enabled : null,
         typeof b.auto_ticket_enabled === 'boolean' ? b.auto_ticket_enabled : null,
+        Array.isArray(b.do_rules_json)
+          ? JSON.stringify(b.do_rules_json.map((x: any) => String(x || '').trim()).filter(Boolean))
+          : null,
+        Array.isArray(b.dont_rules_json)
+          ? JSON.stringify(b.dont_rules_json.map((x: any) => String(x || '').trim()).filter(Boolean))
+          : null,
         id,
       ]
     );

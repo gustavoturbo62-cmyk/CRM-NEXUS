@@ -6,6 +6,7 @@ import {
   createInitialAiBotWorkspaceState,
   loadAiKnowledgeAndAgents,
   renderKnowledgeBaseTabHtml,
+  renderCreateKnowledgeBaseTabHtml,
   renderAiAgentTabHtml,
   bindAiKnowledgeAndAgentEvents,
 } from './ai-knowledge-ui';
@@ -26,7 +27,7 @@ export interface SimulatedTranscriptItem {
 }
 
 export interface BotBuilderState {
-  activeModuleTab: 'flows' | 'knowledge' | 'ai-agent';
+  activeModuleTab: 'flows' | 'knowledge' | 'create-knowledge' | 'ai-agent';
   aiWorkspace: AiBotWorkspaceState;
   flows: BotFlowItem[];
   selectedFlowId: number | null;
@@ -651,10 +652,15 @@ export function renderBotBuilderModuleHtml(
         ${svgIcon('folder', 15)}
         <span>2. Base de Conocimientos</span>
       </button>
+      <button type="button" role="tab" aria-selected="${moduleTab === 'create-knowledge'}"
+        class="tab-btn ${moduleTab === 'create-knowledge' ? 'active' : ''} js-bot-module-tab" data-bot-tab="create-knowledge">
+        ${svgIcon('plus', 15)}
+        <span>3. Crear Base de Conocimientos</span>
+      </button>
       <button type="button" role="tab" aria-selected="${moduleTab === 'ai-agent'}"
         class="tab-btn ${moduleTab === 'ai-agent' ? 'active' : ''} js-bot-module-tab" data-bot-tab="ai-agent">
         ${svgIcon('sparkles', 15)}
-        <span>3. Agente IA Conversacional</span>
+        <span>4. Agente IA Conversacional</span>
       </button>
     </div>
   `;
@@ -664,6 +670,15 @@ export function renderBotBuilderModuleHtml(
       <div class="config-module-container">
         ${moduleTabsHtml}
         ${renderKnowledgeBaseTabHtml(botState.aiWorkspace)}
+      </div>
+    `;
+  }
+
+  if (moduleTab === 'create-knowledge') {
+    return `
+      <div class="config-module-container">
+        ${moduleTabsHtml}
+        ${renderCreateKnowledgeBaseTabHtml(botState.aiWorkspace)}
       </div>
     `;
   }
@@ -1596,7 +1611,10 @@ export function bindBotBuilderEvents(
       if (!tab || tab === botState.activeModuleTab) return;
       botState.activeModuleTab = tab;
       rerender();
-      if ((tab === 'knowledge' || tab === 'ai-agent') && !botState.aiWorkspace.loaded) {
+      if (
+        (tab === 'knowledge' || tab === 'create-knowledge' || tab === 'ai-agent') &&
+        !botState.aiWorkspace.loaded
+      ) {
         try {
           await loadAiKnowledgeAndAgents(botState.aiWorkspace, apiFetch);
           rerender();
@@ -1607,13 +1625,20 @@ export function bindBotBuilderEvents(
     });
   });
 
-  if (botState.activeModuleTab === 'knowledge' || botState.activeModuleTab === 'ai-agent') {
+  if (
+    botState.activeModuleTab === 'knowledge' ||
+    botState.activeModuleTab === 'create-knowledge' ||
+    botState.activeModuleTab === 'ai-agent'
+  ) {
     if (!botState.aiWorkspace.loaded && !botState.aiWorkspace.loading) {
       loadAiKnowledgeAndAgents(botState.aiWorkspace, apiFetch)
         .then(() => rerender())
         .catch(() => {});
     }
-    bindAiKnowledgeAndAgentEvents(botState.aiWorkspace, apiFetch, rerender);
+    bindAiKnowledgeAndAgentEvents(botState.aiWorkspace, apiFetch, rerender, (nextTab) => {
+      botState.activeModuleTab = nextTab;
+      rerender();
+    });
     return;
   }
 

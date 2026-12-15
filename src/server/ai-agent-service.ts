@@ -25,6 +25,8 @@ export interface AiAgentRecord {
   handoff_keywords_json: string[] | string;
   auto_handoff_enabled: boolean;
   auto_ticket_enabled: boolean;
+  do_rules_json?: string[] | string;
+  dont_rules_json?: string[] | string;
 }
 
 export interface AiAgentReplyResult {
@@ -240,10 +242,24 @@ export async function generateConversationalAiReply(params: {
           .join('\n\n')
       : 'NO se encontraron fragmentos coincidentes en la Base de Conocimientos para esta consulta específica.';
 
+  const doRules = parseStrArray(agent.do_rules_json);
+  const dontRules = parseStrArray(agent.dont_rules_json);
+
+  const doRulesBlock =
+    doRules.length > 0
+      ? `CONDICIONES QUE SIEMPRE DEBES CUMPLIR (QUÉ HACER):\n${doRules.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
+      : '';
+  const dontRulesBlock =
+    dontRules.length > 0
+      ? `PROHIBICIONES ESTRICTAS (QUÉ NO DEBES HACER):\n${dontRules.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
+      : '';
+
   const systemPromptParts = [
     `Eres "${agent.name}", asistente conversacional oficial de ${companyName}.`,
     agent.system_prompt || 'Ayuda al cliente de manera clara, amable y precisa en español.',
     toneInstruction(agent.tone),
+    doRulesBlock,
+    dontRulesBlock,
     params.extraInstructions ? `Instrucciones adicionales de este paso:\n${params.extraInstructions}` : '',
     contactContext,
     `REGLAS ESTRICTAS DE RESPUESTA:
