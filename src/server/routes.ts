@@ -727,24 +727,57 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
   try {
     const body = req.body || {};
     const eventType = String(body.event || body.type || 'unknown');
-    const data = body.data || body.message || body;
+    const rootData = body.data || body.payload || body;
+    const msgObj = rootData?.message || rootData;
+    console.log('[OCTUVIA-WEBHOOK]', eventType, JSON.stringify(body).slice(0, 400));
 
-    // Extraer texto o respuesta de botón/lista interactiva de Octuvia
+    // Ignorar ecos de mensajes salientes enviados por nosotros mismos
+    const direction = String(msgObj?.direction || rootData?.direction || '').toLowerCase();
+    if (direction === 'outbound' || msgObj?.from_me === true) {
+      res.status(200).json({ received: true, ignored: 'outbound' });
+      return;
+    }
+
+    // Extraer texto o respuesta de botón/lista interactiva de Octuvia (soporta múltiples formatos)
     const incomingText = String(
-      data?.interactive?.button_reply?.title ||
-        data?.interactive?.button_reply?.id ||
-        data?.interactive?.list_reply?.title ||
-        data?.interactive?.list_reply?.id ||
-        data?.button?.text ||
-        data?.text?.body ||
-        data?.text ||
-        data?.body ||
+      msgObj?.interactive?.button_reply?.title ||
+        msgObj?.interactive?.button_reply?.id ||
+        msgObj?.interactive?.list_reply?.title ||
+        msgObj?.interactive?.list_reply?.id ||
+        msgObj?.button?.text ||
+        msgObj?.content?.text ||
+        msgObj?.text?.body ||
+        (typeof msgObj?.text === 'string' ? msgObj.text : '') ||
+        msgObj?.body ||
+        msgObj?.caption ||
+        rootData?.text ||
         ''
     ).trim();
 
-    const senderHandle = String(data?.from || data?.contact?.phone || data?.sender_id || '').trim();
-    const senderName = String(data?.contact?.name || data?.sender_name || senderHandle || 'Cliente Octuvia').trim();
-    const rawPlatform = String(data?.platform || body?.platform || 'whatsapp').toLowerCase();
+    const senderHandle = String(
+      msgObj?.from ||
+        msgObj?.sender?.phone ||
+        msgObj?.sender?.id ||
+        msgObj?.contact?.phone ||
+        msgObj?.contact?.wa_id ||
+        rootData?.contact?.phone ||
+        rootData?.from ||
+        rootData?.sender_id ||
+        ''
+    ).trim();
+
+    const senderName = String(
+      msgObj?.sender?.name ||
+        msgObj?.contact?.name ||
+        rootData?.contact?.name ||
+        rootData?.sender_name ||
+        senderHandle ||
+        'Cliente Octuvia'
+    ).trim();
+
+    const rawPlatform = String(
+      msgObj?.platform || rootData?.platform || body?.platform || 'whatsapp'
+    ).toLowerCase();
     const channel = ['whatsapp', 'facebook', 'instagram', 'tiktok'].includes(rawPlatform)
       ? rawPlatform
       : 'whatsapp';
@@ -773,12 +806,20 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
         convId = insConv.rows[0].id;
       }
 
+      const convRow = (
+        await db.query('SELECT * FROM omnichannel_conversations WHERE id = $1', [convId])
+      ).rows[0];
+
       const insMsg = await db.query(
         `INSERT INTO omnichannel_messages (conversation_id, sender_type, sender_name, body, delivery_via, time_label, delivery_status)
          VALUES ($1, 'contact', $2, $3, 'wa-api', $4, 'read') RETURNING *`,
         [convId, senderName, incomingText, nowTime]
       );
-      emitRealtimeEvent('message.new', { conversationId: convId, message: insMsg.rows[0] });
+      emitRealtimeEvent('message.new', {
+        conversationId: convId,
+        message: insMsg.rows[0],
+        conversation: convRow,
+      });
 
       import('./bot-engine')
         .then(({ handleIncomingMessageForBot }) => handleIncomingMessageForBot(convId, incomingText))
@@ -1612,7 +1653,32 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
 
     if (conv.channel === 'whatsapp') {
       deliveryVia = conn.wa_active_mode === 'api' ? 'wa-api' : 'wa-qr';
-      if (conn.wa_active_mode !== 'api') {
+      if (conn.wa_active_mode === 'api' && conn.octuvia_api_key && conn.octuvia_account_id) {
+        try {
+          const octResp = await fetch('https://api.octuvia.com/v1/messages', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${conn.octuvia_api_key}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({
+              account_id: conn.octuvia_account_id,
+              to: conv.contact_handle,
+              type: 'text',
+              text: { body: finalBody },
+            }),
+          });
+          if (octResp.ok) {
+            initialDeliveryStatus = 'delivered';
+          } else {
+            const errTxt = await octResp.text().catch(() => '');
+            console.warn('[OCTUVIA-SEND] Respuesta Octuvia:', octResp.status, errTxt.slice(0, 250));
+          }
+        } catch (octErr) {
+          console.warn('[OCTUVIA-SEND] Error enviando por Octuvia API:', (octErr as Error).message);
+        }
+      } else if (conn.wa_active_mode !== 'api') {
         const qrRes = await sendWhatsAppQrDirectMessage(conv.contact_handle, cleanBody, {
           mediaType: media_type,
           mediaUrl: media_url,

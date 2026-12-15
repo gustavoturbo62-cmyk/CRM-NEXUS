@@ -1422,12 +1422,15 @@ export function renderOmnichannelInboxModuleHtml(
                 }
 
                 if (sub.channelFilter === 'whatsapp') {
-                  if (conn.wa_qr_status !== 'connected') {
+                  const isOctuviaLinked =
+                    conn.wa_active_mode === 'api' && Boolean(conn.octuvia_api_key && conn.octuvia_api_key.trim());
+                  const isWaLinked = conn.wa_qr_status === 'connected' || isOctuviaLinked;
+                  if (!isWaLinked) {
       return `
                       <div class="inbox-empty-channel-box">
                         <span class="empty-icon-circle wa">${svgIcon('whatsapp', 30)}</span>
                         <strong>WhatsApp no vinculado</strong>
-                        <p>Escanea el código QR en Conexiones para vincular tu WhatsApp Normal o Business.</p>
+                        <p>Escanea el código QR o configura Octuvia API en Conexiones para vincular tu WhatsApp.</p>
                         <button type="button" class="btn btn-primary btn-sm js-goto-connections" style="margin-top:0.35rem;">
                           ${svgIcon('settings', 14)} <span>Vincular WhatsApp</span>
                         </button>
@@ -1437,8 +1440,12 @@ export function renderOmnichannelInboxModuleHtml(
       return `
                     <div class="inbox-empty-channel-box">
                       <span class="empty-icon-circle wa">${svgIcon('whatsapp', 30)}</span>
-                      <strong>WhatsApp Vinculado y Activo</strong>
-                      <p>Número vinculado: ${conn.wa_qr_phone || 'WhatsApp'}. Los mensajes entrantes o salientes se mostrarán aquí en vivo.</p>
+                      <strong>${isOctuviaLinked ? 'Octuvia API Vinculado y Activo' : 'WhatsApp Vinculado y Activo'}</strong>
+                      <p>${
+                        isOctuviaLinked
+                          ? `Cuenta conectada: ${conn.octuvia_account_id || 'Octuvia API'}. Los mensajes que lleguen al webhook o chats que inicies aparecerán aquí en vivo.`
+                          : `Número vinculado: ${conn.wa_qr_phone || 'WhatsApp'}. Los mensajes entrantes o salientes se mostrarán aquí en vivo.`
+                      }</p>
                       <div style="display:flex;gap:0.4rem;flex-wrap:wrap;justify-content:center;margin-top:0.35rem;">
                         <button type="button" class="btn btn-secondary btn-sm js-opt-sync-wa">
                           ${svgIcon('refresh', 14)} <span>Sincronizar</span>
