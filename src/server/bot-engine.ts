@@ -77,6 +77,8 @@ export interface BotNode {
   delay_amount?: number;
   delay_unit?: 'minutes' | 'hours' | 'days';
   cancel_on_reply?: boolean;
+  reply_delay_sec?: number;
+  crm_field?: 'none' | 'full_name' | 'email' | 'company' | 'phone' | 'tax_id' | 'job_position' | 'address' | 'website' | 'custom';
   ticket_category?: string;
   ticket_priority?: 'low' | 'medium' | 'high' | 'critical';
   ticket_subject?: string;
@@ -588,6 +590,70 @@ export async function handleIncomingMessageForBot(
       }
       vars.last_customer_message = text;
 
+      // Si el nodo captura datos directamente en la ficha del contacto CRM
+      if (waitNode.crm_field && waitNode.crm_field !== 'none') {
+        try {
+          const contactId = await ensureContactForConversation(conv);
+          const allowedCols = new Set([
+            'full_name',
+            'email',
+            'company',
+            'phone',
+            'tax_id',
+            'job_position',
+            'address',
+            'website',
+          ]);
+          const fieldLabels: Record<string, string> = {
+            full_name: 'Nombre completo',
+            email: 'Correo electrónico',
+            company: 'Empresa',
+            phone: 'Teléfono',
+            tax_id: 'DNI / RUC',
+            job_position: 'Cargo',
+            address: 'Dirección',
+            website: 'Sitio Web',
+            custom: waitNode.field_name || waitNode.variable || 'Campo personalizado',
+          };
+          if (allowedCols.has(waitNode.crm_field)) {
+            await db.query(
+              `UPDATE crm_contacts SET ${waitNode.crm_field} = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+              [text.slice(0, 180), contactId]
+            );
+            if (waitNode.crm_field === 'full_name') {
+              await db.query(`UPDATE omnichannel_conversations SET contact_name = $1 WHERE id = $2`, [
+                text.slice(0, 160),
+                conv.id,
+              ]);
+              conv.contact_name = text.slice(0, 160);
+              emitRealtimeEvent('conversation.update', { conversationId: conv.id });
+            }
+          } else if (waitNode.crm_field === 'custom') {
+            const key = String(waitNode.field_name || waitNode.variable || 'dato').trim() || 'dato';
+            const cRes = await db.query<{ custom_fields_json: any }>(
+              `SELECT custom_fields_json FROM crm_contacts WHERE id = $1`,
+              [contactId]
+            );
+            const cf = parseJsonObject(cRes.rows[0]?.custom_fields_json);
+            cf[key] = text;
+            await db.query(
+              `UPDATE crm_contacts SET custom_fields_json = $1::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+              [JSON.stringify(cf), contactId]
+            );
+          }
+          await createSystemChatEvent(
+            conv.id,
+            'crm_contact_updated',
+            `Dato guardado en CRM (${fieldLabels[waitNode.crm_field] || waitNode.crm_field}): ${text}`,
+            { field: waitNode.crm_field, value: text, contact_id: contactId },
+            'Bot CRM'
+          );
+          emitRealtimeEvent('conversation.update', { contactId, conversationId: conv.id });
+        } catch (err) {
+          console.error('[BOT-ENGINE] Error guardando dato CRM del cliente:', (err as Error).message);
+        }
+      }
+
       // Ramificación inteligente por botón / opción de lista / menú (soporta múltiples conexiones)
       const jumpTargets = resolveOptionJumpTargets(waitNode, text);
       if (jumpTargets.length > 0) {
@@ -713,6 +779,12 @@ async function executeBotNodesFromIndex(
     const node = nodes[i];
     currentNodeId = node.id;
     let jumped = false;
+
+    // Retraso anti-spam configurable por nodo (3s, 5s o 7s) antes de enviar respuesta
+    const antiSpamSec = Math.max(0, Math.min(15, Number(node.reply_delay_sec || 0)));
+    if (antiSpamSec > 0) {
+      await new Promise((resolve) => setTimeout(resolve, antiSpamSec * 1000));
+    }
 
     if (node.type === 'bot_says') {
       const msg = interpolateVars(node.text || '', vars, conv.contact_name);
@@ -923,6 +995,9 @@ async function executeBotNodesFromIndex(
       finalState = 'waiting_input';
       break;
     } else if (node.type === 'customer_says') {
+      if (node.text && node.text.trim()) {
+        await dispatchBotOutboundMessage(conv, interpolateVars(node.text, vars, conv.contact_name));
+      }
       finalState = 'waiting_input';
       break;
     } else if (node.type === 'decision_box') {

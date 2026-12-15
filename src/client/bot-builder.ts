@@ -94,7 +94,7 @@ const NODE_META: Record<
   }
 > = {
   bot_says: { title: 'Bot Dice (Texto)', badge: 'Flow', color: '#10b981', icon: 'bot', category: 'Flow' },
-  customer_says: { title: 'Cliente Dice', badge: 'Flow', color: '#3b82f6', icon: 'user', category: 'Flow' },
+  customer_says: { title: 'Capturar Dato → CRM', badge: 'Flow', color: '#3b82f6', icon: 'user', category: 'Flow' },
   menu_options: { title: 'Menú Numerado', badge: 'Flow', color: '#0ea5e9', icon: 'listChecks', category: 'Flow' },
   interactive_buttons: { title: 'Botones Interactivos (3)', badge: 'Octuvia', color: '#4f46e5', icon: 'sparkles', category: 'Octuvia & Interactivos' },
   interactive_list: { title: 'Lista Desplegable (10)', badge: 'Octuvia', color: '#0284c7', icon: 'listChecks', category: 'Octuvia & Interactivos' },
@@ -120,7 +120,15 @@ function createDefaultNode(type: BotNodeType): BotNodeItem {
     case 'bot_says':
       return { id, type, label: 'Respuesta del Bot', text: 'Hola {{nombre}}, ¿en qué podemos ayudarte hoy?' };
     case 'customer_says':
-      return { id, type, label: 'Entrada del Cliente', variable: 'respuesta_cliente', placeholder: 'Esperar respuesta...' };
+      return {
+        id,
+        type,
+        label: 'Capturar Dato del Cliente',
+        text: 'Por favor, indícanos tu nombre completo o correo para registrarte:',
+        variable: 'dato_cliente',
+        crm_field: 'full_name',
+        placeholder: 'Esperar respuesta...',
+      };
     case 'interactive_buttons':
       return {
         id,
@@ -282,7 +290,21 @@ function renderInsertMenuHtml(afterIndex: number): string {
 
 function summarizeNode(node: BotNodeItem): string {
   if (node.type === 'bot_says') return node.text || 'Sin texto configurado';
-  if (node.type === 'customer_says') return `Guarda respuesta en {{${node.variable || 'entrada'}}}`;
+  if (node.type === 'customer_says') {
+    const crmMap: Record<string, string> = {
+      full_name: 'Nombre CRM',
+      email: 'Correo CRM',
+      company: 'Empresa CRM',
+      phone: 'Teléfono CRM',
+      tax_id: 'DNI/RUC CRM',
+      job_position: 'Cargo CRM',
+      address: 'Dirección CRM',
+      website: 'Web CRM',
+      custom: `Campo "${node.field_name || node.variable || 'dato'}"`,
+    };
+    const dest = node.crm_field && node.crm_field !== 'none' ? crmMap[node.crm_field] || node.crm_field : `{{${node.variable || 'entrada'}}}`;
+    return `${node.text ? `${node.text} · ` : ''}Guarda en ${dest}`;
+  }
   if (node.type === 'interactive_buttons') {
     const names = (node.buttons || []).map((b) => `[${b.title}]`).join(' ');
     return `${node.text || 'Botones interactivos'}\n${names || 'Sin botones'}`;
@@ -759,6 +781,11 @@ export function renderBotBuilderModuleHtml(
                                 <span class="bot-node-accent-dot" style="background:${meta.color};"></span>
                                 <span class="bot-node-type-badge">${meta.title}</span>
                                 ${
+                                  Number(node.reply_delay_sec || 0) > 0
+                                    ? `<span class="bot-node-delay-badge" title="Retraso anti-spam antes de responder">${svgIcon('clock', 10)} ${Number(node.reply_delay_sec)}s</span>`
+                                    : ''
+                                }
+                                ${
                                   canEdit
                                     ? `<button type="button" class="bot-node-delete bot-node-delete-h js-bot-remove-node" data-node-id="${escapeHtml(node.id)}" title="Eliminar nodo">
                                         ${svgIcon('trash', 13)}
@@ -879,6 +906,7 @@ export function renderBotBuilderModuleHtml(
                     const meta = NODE_META[selectedNode.type] || { title: selectedNode.type, icon: 'bot' as IconName, color: '#6366f1', category: 'Flow' };
                     const hasTextProp =
                       selectedNode.type === 'bot_says' ||
+                      selectedNode.type === 'customer_says' ||
                       selectedNode.type === 'interactive_buttons' ||
                       selectedNode.type === 'interactive_list' ||
                       selectedNode.type === 'cta_url_button' ||
@@ -947,7 +975,9 @@ export function renderBotBuilderModuleHtml(
                                 ? 'Texto / Pie de foto (Caption)'
                                 : selectedNode.type === 'wait_followup'
                                   ? 'Mensaje de seguimiento automático (opcional)'
-                                  : 'Mensaje del Bot'
+                                  : selectedNode.type === 'customer_says'
+                                    ? 'Pregunta al cliente (opcional)'
+                                    : 'Mensaje del Bot'
                             }</span>
                           </label>
                           <textarea rows="4" class="form-control js-node-prop" id="bot-node-text-area" data-prop="text" placeholder="Escribe lo que responderá el bot..." ${canEdit ? '' : 'disabled'}>${escapeHtml(selectedNode.text || '')}</textarea>
@@ -1166,6 +1196,38 @@ export function renderBotBuilderModuleHtml(
                     }
 
                     ${
+                      selectedNode.type === 'customer_says'
+                        ? `
+                        <div class="m3-prop-card">
+                          <label class="m3-field-card-label">
+                            ${svgIcon('userCheck', 13)}
+                            <span>Guardar respuesta en ficha del CRM</span>
+                          </label>
+                          <select class="form-select js-node-prop" data-prop="crm_field" ${canEdit ? '' : 'disabled'}>
+                            <option value="full_name" ${selectedNode.crm_field === 'full_name' ? 'selected' : ''}>Nombre completo del Contacto</option>
+                            <option value="email" ${selectedNode.crm_field === 'email' ? 'selected' : ''}>Correo electrónico</option>
+                            <option value="company" ${selectedNode.crm_field === 'company' ? 'selected' : ''}>Empresa / Razón Social</option>
+                            <option value="phone" ${selectedNode.crm_field === 'phone' ? 'selected' : ''}>Teléfono</option>
+                            <option value="tax_id" ${selectedNode.crm_field === 'tax_id' ? 'selected' : ''}>DNI / RUC / Documento</option>
+                            <option value="job_position" ${selectedNode.crm_field === 'job_position' ? 'selected' : ''}>Cargo / Puesto</option>
+                            <option value="address" ${selectedNode.crm_field === 'address' ? 'selected' : ''}>Dirección / Ciudad</option>
+                            <option value="website" ${selectedNode.crm_field === 'website' ? 'selected' : ''}>Sitio Web</option>
+                            <option value="custom" ${selectedNode.crm_field === 'custom' ? 'selected' : ''}>Campo personalizado</option>
+                            <option value="none" ${!selectedNode.crm_field || selectedNode.crm_field === 'none' ? 'selected' : ''}>Solo guardar en variable del flujo</option>
+                          </select>
+                          ${
+                            selectedNode.crm_field === 'custom'
+                              ? `<div style="margin-top:0.45rem;">
+                                   <input type="text" class="form-control js-node-prop" data-prop="field_name" value="${escapeHtml(selectedNode.field_name || '')}" placeholder="Nombre del campo (ej. presupuesto)" ${canEdit ? '' : 'disabled'} />
+                                 </div>`
+                              : ''
+                          }
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
                       selectedNode.type === 'customer_says' || selectedNode.type === 'menu_options' || selectedNode.type === 'custom_field'
                         ? `
                         <div class="form-group">
@@ -1335,6 +1397,36 @@ export function renderBotBuilderModuleHtml(
                         <div class="form-group">
                           <label class="form-label">Nombre del campo en Contacto</label>
                           <input type="text" class="form-control js-node-prop" data-prop="field_name" value="${escapeHtml(selectedNode.field_name || '')}" placeholder="ej: empresa, presupuesto" ${canEdit ? '' : 'disabled'} />
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type !== 'end_connection'
+                        ? `
+                        <div class="m3-prop-card" style="margin-top:0.35rem;">
+                          <label class="m3-field-card-label">
+                            ${svgIcon('clock', 13)}
+                            <span>Retraso anti-spam antes de responder</span>
+                          </label>
+                          <div class="bot-delay-pills">
+                            ${[0, 3, 5, 7]
+                              .map(
+                                (sec) => `
+                              <button
+                                type="button"
+                                class="bot-delay-pill ${Number(selectedNode.reply_delay_sec || 0) === sec ? 'active' : ''} js-bot-set-delay"
+                                data-delay-sec="${sec}"
+                                ${canEdit ? '' : 'disabled'}
+                              >${sec === 0 ? '0s' : `${sec} seg`}</button>
+                            `
+                              )
+                              .join('')}
+                          </div>
+                          <span class="text-muted" style="font-size:0.7rem;display:block;margin-top:0.3rem;">
+                            Simula escritura humana para evitar bloqueos o detección de spam en WhatsApp.
+                          </span>
                         </div>
                         `
                         : ''
@@ -1631,6 +1723,14 @@ export function bindBotBuilderEvents(
         const previewTxt = document.querySelector('#bot-live-preview-bubble .bot-preview-txt');
         if (previewTxt) previewTxt.textContent = (el as HTMLTextAreaElement).value || 'Sin texto configurado';
       }
+    });
+  });
+
+  document.querySelectorAll('.js-bot-set-delay').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sec = Number(btn.getAttribute('data-delay-sec') || '0');
+      updateSelectedNodeProp('reply_delay_sec', sec);
+      rerender();
     });
   });
 

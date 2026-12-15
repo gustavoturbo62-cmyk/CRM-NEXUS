@@ -10781,8 +10781,7 @@ body.sidebar-collapsed .sidebar-brand-trigger {
   position: fixed;
   inset: 0;
   z-index: 8800;
-  background: rgba(9, 13, 22, 0.25);
-  backdrop-filter: blur(2px);
+  background: transparent;
 }
 
 .bot-flows-card-drawer {
@@ -11761,9 +11760,53 @@ a,
   background: var(--widget-bg);
   border: 1px solid var(--widget-border);
   border-radius: 22px;
-  box-shadow: 0 20px 44px rgba(15, 23, 42, 0.16);
-  z-index: 60;
+  box-shadow: 0 22px 52px rgba(15, 23, 42, 0.2);
+  z-index: 8900;
   overflow: hidden;
+  animation: m3PopIn 0.18s cubic-bezier(0.2, 0.9, 0.2, 1);
+}
+
+.bot-delay-pills {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 0.35rem;
+}
+
+.bot-delay-pill {
+  border: 1px solid var(--widget-border);
+  background: var(--surface-subtle);
+  color: var(--text-main);
+  border-radius: 999px;
+  padding: 0.38rem 0.4rem;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.bot-delay-pill:hover {
+  border-color: var(--primary);
+}
+
+.bot-delay-pill.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--primary) 30%, transparent);
+}
+
+.bot-node-delay-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.66rem;
+  font-weight: 700;
+  background: color-mix(in srgb, #f59e0b 14%, var(--surface));
+  color: #b45309;
+  border: 1px solid color-mix(in srgb, #f59e0b 32%, transparent);
+  flex-shrink: 0;
 }
 
 .bot-trigger-drawer-body {

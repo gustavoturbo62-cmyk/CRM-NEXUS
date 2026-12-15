@@ -382,6 +382,8 @@ export interface BotNodeItem {
   delay_amount?: number;
   delay_unit?: 'minutes' | 'hours' | 'days';
   cancel_on_reply?: boolean;
+  reply_delay_sec?: number;
+  crm_field?: 'none' | 'full_name' | 'email' | 'company' | 'phone' | 'tax_id' | 'job_position' | 'address' | 'website' | 'custom';
   ticket_category?: string;
   ticket_priority?: 'low' | 'medium' | 'high' | 'critical';
   ticket_subject?: string;
