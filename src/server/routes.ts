@@ -121,15 +121,71 @@ async function getRoleWithPermissions(roleId: number) {
   };
 }
 
-// Dynamic PWA Manifest endpoint
+function detectImageMimeType(url: string): string {
+  const clean = (url || '').trim();
+  const dataMatch = /^data:(image\/[a-zA-Z0-9.+-]+);/i.exec(clean);
+  if (dataMatch) return dataMatch[1].toLowerCase();
+  const withoutQuery = clean.split('?')[0].split('#')[0].toLowerCase();
+  if (withoutQuery.endsWith('.png')) return 'image/png';
+  if (withoutQuery.endsWith('.jpg') || withoutQuery.endsWith('.jpeg')) return 'image/jpeg';
+  if (withoutQuery.endsWith('.webp')) return 'image/webp';
+  if (withoutQuery.endsWith('.gif')) return 'image/gif';
+  if (withoutQuery.endsWith('.ico')) return 'image/x-icon';
+  if (withoutQuery.endsWith('.svg')) return 'image/svg+xml';
+  return 'image/png';
+}
+
+function appendCacheVersion(url: string, version: string): string {
+  if (!url || url.startsWith('data:')) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}v=${encodeURIComponent(version)}`;
+}
+
+// Dynamic /favicon.ico synced with system_settings
+router.get('/favicon.ico', async (_req: Request, res: Response) => {
+  try {
+    const settingsRes = await db.query('SELECT favicon_url, pwa_logo_url FROM system_settings WHERE id = 1');
+    const s = settingsRes.rows[0] || {};
+    const target = s.favicon_url || s.pwa_logo_url || '/default-icon.svg';
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    if (typeof target === 'string' && target.startsWith('data:')) {
+      const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/i.exec(target);
+      if (m) {
+        res.setHeader('Content-Type', m[1]);
+        return res.send(Buffer.from(m[2], 'base64'));
+      }
+    }
+    return res.redirect(302, target);
+  } catch {
+    return res.redirect(302, '/default-icon.svg');
+  }
+});
+
+// Dynamic PWA Manifest endpoint (synced with system favicon & branding)
 router.get('/manifest.webmanifest', async (_req: Request, res: Response) => {
   try {
     const settingsRes = await db.query('SELECT * FROM system_settings WHERE id = 1');
     const s = settingsRes.rows[0] || {};
     const appName = s.commercial_name || 'NexusCRM Cloud';
-    const iconUrl = s.pwa_logo_url || '/default-icon.svg';
+    const rawIconUrl = s.pwa_logo_url || s.favicon_url || '/default-icon.svg';
+    const version = s.updated_at ? String(new Date(s.updated_at).getTime()) : '1';
+    const iconUrl = appendCacheVersion(rawIconUrl, version);
+    const iconMime = detectImageMimeType(rawIconUrl);
+    const isSvg = iconMime === 'image/svg+xml';
+
+    const icons = isSvg
+      ? [
+          { src: iconUrl, sizes: 'any', type: 'image/svg+xml', purpose: 'any' },
+          { src: iconUrl, sizes: '512x512', type: 'image/svg+xml', purpose: 'maskable' },
+        ]
+      : [
+          { src: iconUrl, sizes: '192x192', type: iconMime, purpose: 'any' },
+          { src: iconUrl, sizes: '512x512', type: iconMime, purpose: 'any' },
+          { src: iconUrl, sizes: '512x512', type: iconMime, purpose: 'maskable' },
+        ];
 
     const manifest = {
+      id: '/',
       name: `${appName} — Sistema SaaS CRM`,
       short_name: appName.slice(0, 20),
       description: `${s.legal_name || appName} - Plataforma SaaS Omnicanal`,
@@ -140,23 +196,11 @@ router.get('/manifest.webmanifest', async (_req: Request, res: Response) => {
       background_color: s.page_bg_dark || '#090d16',
       theme_color: s.btn_bg_light || '#4f46e5',
       categories: ['business', 'productivity', 'communication'],
-      icons: [
-        {
-          src: iconUrl,
-          sizes: '192x192',
-          type: iconUrl.startsWith('data:image/png') ? 'image/png' : 'image/svg+xml',
-          purpose: 'any maskable',
-        },
-        {
-          src: iconUrl,
-          sizes: '512x512',
-          type: iconUrl.startsWith('data:image/png') ? 'image/png' : 'image/svg+xml',
-          purpose: 'any maskable',
-        },
-      ],
+      icons,
     };
 
     res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.json(manifest);
   } catch (err) {
     res.status(500).json({ error: 'Error generando manifest PWA' });
@@ -795,24 +839,30 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
       return;
     }
 
-    // Manejar reacciones entrantes reales desde WhatsApp / Octuvia
-    const reactionObj =
-      (msgObj?.content && typeof msgObj.content === 'object' ? msgObj.content.reaction : null) ||
-      msgObj?.reaction ||
-      objData?.reaction;
-    if (
+    // Manejar reacciones entrantes reales desde WhatsApp / Octuvia (data.object.object === 'reaction')
+    const isOctuviaReaction =
       eventType === 'message.reaction' ||
-      String(msgObj?.type || '').toLowerCase() === 'reaction' ||
-      (reactionObj && typeof reactionObj === 'object')
-    ) {
+      String(objData?.object || '').toLowerCase() === 'reaction' ||
+      String(msgObj?.type || '').toLowerCase() === 'reaction';
+    if (isOctuviaReaction) {
+      const reactionObj =
+        (msgObj?.content && typeof msgObj.content === 'object' ? msgObj.content.reaction : null) ||
+        msgObj?.reaction ||
+        objData;
       const targetExtId = String(
-        reactionObj?.message_id ||
+        objData?.message_id ||
+          reactionObj?.message_id ||
           reactionObj?.target_message_id ||
           msgObj?.reply_to ||
-          msgObj?.id ||
           ''
       ).trim();
-      const reactEmoji = String(reactionObj?.emoji || msgObj?.emoji || '').trim();
+      const action = String(objData?.action || reactionObj?.action || 'added').toLowerCase();
+      const reactEmoji =
+        action === 'removed' ? '' : String(objData?.emoji || reactionObj?.emoji || msgObj?.emoji || '').trim();
+      const reactorName = String(
+        objData?.contact?.name || objData?.contact?.id || 'Contacto'
+      ).trim();
+
       if (targetExtId) {
         const targetRes = await db.query(
           'SELECT * FROM omnichannel_messages WHERE wa_message_id = $1 LIMIT 1',
@@ -828,10 +878,9 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
           } catch {
             current = [];
           }
-          // Reemplazar o quitar reacción del contacto (user_id: 0)
           current = current.filter((r) => Number(r.user_id || 0) !== 0);
           if (reactEmoji) {
-            current.push({ emoji: reactEmoji, user_id: 0, user_name: 'Contacto' });
+            current.push({ emoji: reactEmoji, user_id: 0, user_name: reactorName });
           }
           const updReact = await db.query(
             `UPDATE omnichannel_messages SET reactions_json = $1::jsonb WHERE id = $2 RETURNING *`,
@@ -843,9 +892,11 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
               message: updReact.rows[0],
             });
           }
+        } else {
+          console.warn('[OCTUVIA-REACTION] No se encontró mensaje con wa_message_id:', targetExtId);
         }
       }
-      res.status(200).json({ received: true, reaction: reactEmoji || 'removed' });
+      res.status(200).json({ received: true, reaction: reactEmoji || 'removed', targetExtId });
       return;
     }
 
@@ -1034,7 +1085,7 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
 
       import('./bot-engine')
         .then(({ handleIncomingMessageForBot }) => handleIncomingMessageForBot(convId, incomingText))
-        .catch(() => {});
+        .catch((botErr) => console.error('[BOT-ENGINE] Error procesando mensaje:', botErr));
     }
 
     emitRealtimeEvent('inbox.refresh', { source: 'octuvia', event: eventType });

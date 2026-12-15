@@ -269,15 +269,23 @@ async function dispatchBotOutboundMessage(
     ]
   );
 
-  await db.query(
+  const updConv = await db.query(
     `UPDATE omnichannel_conversations
      SET last_message_text = $1, last_message_time = $2, updated_at = CURRENT_TIMESTAMP
-     WHERE id = $3`,
+     WHERE id = $3
+     RETURNING *`,
     [(cleanText || opts?.media_filename || 'Mensaje Bot').slice(0, 140), timeLabel, conversation.id]
   );
 
-  emitRealtimeEvent('message.new', { conversationId: conversation.id, message: ins.rows[0] });
-  emitRealtimeEvent('conversation.update', { conversationId: conversation.id });
+  emitRealtimeEvent('message.new', {
+    conversationId: conversation.id,
+    message: ins.rows[0],
+    conversation: updConv.rows[0] || null,
+  });
+  emitRealtimeEvent('conversation.update', {
+    conversationId: conversation.id,
+    conversation: updConv.rows[0] || null,
+  });
 }
 
 export async function generateNextTicketCode(): Promise<string> {
@@ -407,9 +415,16 @@ export async function handleIncomingMessageForBot(
        ORDER BY id ASC`,
       [conv.channel]
     );
+    console.log(`[BOT-ENGINE] Conv #${conversationId} (${conv.channel}) texto="${text}" -> flujos activos: ${flowsRes.rowCount}`);
     if (flowsRes.rowCount === 0) return;
 
-    const lower = text.toLowerCase();
+    const normalize = (s: string) =>
+      String(s || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim();
+    const lower = normalize(text);
     let matchedFlow: BotFlowRecord | null = null;
 
     for (const f of flowsRes.rows) {
@@ -428,15 +443,25 @@ export async function handleIncomingMessageForBot(
         }
       }
       if (f.trigger_type === 'keyword') {
-        const keywords = parseJsonArray<string>(f.trigger_keywords);
-        if (keywords.some((kw) => kw && lower.includes(String(kw).toLowerCase()))) {
+        let keywords = parseJsonArray<string>(f.trigger_keywords);
+        if (keywords.length === 0 && typeof f.trigger_keywords === 'string') {
+          keywords = f.trigger_keywords
+            .split(',')
+            .map((k) => k.trim())
+            .filter(Boolean);
+        }
+        if (keywords.some((kw) => kw && lower.includes(normalize(String(kw))))) {
           matchedFlow = f;
           break;
         }
       }
     }
 
-    if (!matchedFlow) return;
+    if (!matchedFlow) {
+      console.log(`[BOT-ENGINE] Ningún flujo activo coincidió con "${text}"`);
+      return;
+    }
+    console.log(`[BOT-ENGINE] Ejecutando flujo #${matchedFlow.id} ("${matchedFlow.name}")`);
     flowId = matchedFlow.id;
     nodes = parseJsonArray<BotNode>(matchedFlow.nodes_json);
     vars = { last_customer_message: text };
@@ -547,7 +572,7 @@ export async function handleIncomingMessageForBot(
         octuviaPayload: {
           type: mType,
           [mType]: {
-            link: mUrl,
+            url: mUrl,
             ...(caption && mType !== 'audio' ? { caption } : {}),
             ...(mType === 'document' && node.media_filename ? { filename: node.media_filename } : {}),
           },
