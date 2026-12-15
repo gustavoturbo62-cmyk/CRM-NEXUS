@@ -150,10 +150,11 @@ crmRouter.put(
       const enabled = Boolean(bot_enabled);
       const userId = req.user?.userId || null;
 
-      await db.query(
+      const upd = await db.query(
         `UPDATE omnichannel_conversations
          SET bot_enabled = $1, bot_paused_by = $2, updated_at = CURRENT_TIMESTAMP
-         WHERE id = $3`,
+         WHERE id = $3
+         RETURNING *`,
         [enabled, enabled ? null : userId, convId]
       );
 
@@ -167,8 +168,13 @@ crmRouter.put(
         'Control Bot'
       );
 
-      emitRealtimeEvent('conversation.update', { conversationId: convId, bot_enabled: enabled });
-      res.json({ ok: true, bot_enabled: enabled });
+      const updatedConv = upd.rows[0] || null;
+      emitRealtimeEvent('conversation.update', {
+        conversationId: convId,
+        bot_enabled: enabled,
+        conversation: updatedConv,
+      });
+      res.json({ ok: true, bot_enabled: enabled, conversation: updatedConv });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }

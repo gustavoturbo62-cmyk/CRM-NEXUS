@@ -4574,6 +4574,22 @@ export function bindOmnichannelInboxEvents(callbacks: {
       let changed = false;
       if (diff.conversations.length !== sub.conversations.length) {
         changed = true;
+      } else {
+        for (let i = 0; i < diff.conversations.length; i++) {
+          const a = diff.conversations[i];
+          const b = sub.conversations[i];
+          if (
+            !b ||
+            a.id !== b.id ||
+            a.last_message_text !== b.last_message_text ||
+            a.last_message_time !== b.last_message_time ||
+            a.unread_count !== b.unread_count ||
+            a.bot_enabled !== b.bot_enabled
+          ) {
+            changed = true;
+            break;
+          }
+        }
       }
       sub.conversations = diff.conversations;
 
@@ -4763,11 +4779,36 @@ export function bindOmnichannelInboxEvents(callbacks: {
 
     es.addEventListener('conversation.update', (ev: MessageEvent) => {
       try {
-        const data = JSON.parse(ev.data) as { conversationId: number; unreadCount?: number };
-        const conv = sub.conversations.find((c) => c.id === data.conversationId);
-        if (conv && data.unreadCount !== undefined) {
-          conv.unread_count = data.unreadCount;
+        const data = JSON.parse(ev.data) as {
+          conversationId?: number;
+          unreadCount?: number;
+          bot_enabled?: boolean;
+          conversation?: OmnichannelConversation | null;
+        };
+        const targetId = data.conversationId || data.conversation?.id;
+        if (!targetId) return;
+        const conv = sub.conversations.find((c) => c.id === targetId);
+        if (conv) {
+          if (data.conversation) Object.assign(conv, data.conversation);
+          if (data.unreadCount !== undefined) conv.unread_count = data.unreadCount;
+          if (data.bot_enabled !== undefined) conv.bot_enabled = data.bot_enabled;
           patchConversationItemInDom(conv);
+
+          // Actualizar botón Bot Activo / Bot Pausado en vivo sin parpadear
+          if (data.bot_enabled !== undefined && sub.selectedConversationId === targetId) {
+            const botBtn = document.getElementById('btn-toggle-conv-bot');
+            if (botBtn) {
+              const isOn = data.bot_enabled !== false;
+              botBtn.setAttribute('data-bot-enabled', isOn ? '1' : '0');
+              botBtn.classList.toggle('is-on', isOn);
+              botBtn.classList.toggle('is-paused', !isOn);
+              const lbl = botBtn.querySelector('.chat-btn-label-desktop');
+              if (lbl) lbl.textContent = isOn ? 'Bot Activo' : 'Bot Pausado';
+            }
+          }
+        } else if (data.conversation) {
+          sub.conversations.unshift(data.conversation);
+          preserveFocusRerender();
         }
       } catch {}
     });
@@ -4794,6 +4835,20 @@ export function bindOmnichannelInboxEvents(callbacks: {
     es.addEventListener('inbox.refresh', async () => {
       await refreshInbox();
     });
+
+    // Respaldo de tiempo real: si SSE se desconecta momentáneamente detrás de un proxy, sincroniza cada 3.5s
+    if (activeInboxPollTimer !== null) {
+      window.clearInterval(activeInboxPollTimer);
+    }
+    activeInboxPollTimer = window.setInterval(() => {
+      if (!document.querySelector('.inbox-workspace-100vh')) {
+        clearLiveTimers();
+        return;
+      }
+      if (!activeInboxEventSource || activeInboxEventSource.readyState !== EventSource.OPEN) {
+        syncIncrementalChanges();
+      }
+    }, 3500);
   }
 
   activeVisibilityHandler = () => {
@@ -5279,19 +5334,27 @@ export function bindOmnichannelInboxEvents(callbacks: {
     rerender();
   });
 
-  // Control explícito Bot Activo / Bot Pausado (Handoff Humano)
+  // Control explícito Bot Activo / Bot Pausado (Handoff Humano) con actualización inmediata
   document.getElementById('btn-toggle-conv-bot')?.addEventListener('click', async (e) => {
     const btn = e.currentTarget as HTMLButtonElement;
     const convId = Number(btn.getAttribute('data-conv-id'));
     const currentlyEnabled = btn.getAttribute('data-bot-enabled') === '1';
     const nextEnabled = !currentlyEnabled;
+    btn.disabled = true;
     try {
-      await apiFetch(`/api/inbox/conversations/${convId}/bot-toggle`, {
-        method: 'PUT',
-        body: JSON.stringify({ bot_enabled: nextEnabled }),
-      });
+      const res = await apiFetch<{ ok: boolean; bot_enabled: boolean; conversation?: OmnichannelConversation }>(
+        `/api/inbox/conversations/${convId}/bot-toggle`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ bot_enabled: nextEnabled }),
+        }
+      );
       const targetConv = sub.conversations.find((c) => c.id === convId);
-      if (targetConv) targetConv.bot_enabled = nextEnabled;
+      if (targetConv) {
+        if (res.conversation) Object.assign(targetConv, res.conversation);
+        targetConv.bot_enabled = res.bot_enabled;
+      }
+      rerender();
       showSystemToast(
         nextEnabled ? 'Bot Reactivado' : 'Control Humano Activo',
         nextEnabled
@@ -5299,9 +5362,9 @@ export function bindOmnichannelInboxEvents(callbacks: {
           : 'El Bot fue pausado para que atiendas personalmente.',
         nextEnabled ? 'success' : 'info'
       );
-      await refreshInbox();
     } catch (err) {
-      showSystemToast('Error', (err as Error).message, 'danger');
+      btn.disabled = false;
+      showSystemToast('Error cambiando estado del Bot', (err as Error).message, 'danger');
     }
   });
 

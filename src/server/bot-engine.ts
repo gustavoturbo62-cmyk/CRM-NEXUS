@@ -170,18 +170,19 @@ async function sendViaOctuviaApi(
     const accountId = String(row.octuvia_account_id || '').trim();
     if (!apiKey || !accountId) return { sent: false, viaOctuvia: false };
 
-    const r = await fetch(
-      `https://api.octuvia.com/v1/accounts/${encodeURIComponent(accountId)}/messages`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({ to: recipient, ...payload }),
-      }
-    );
+    const r = await fetch('https://api.octuvia.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ account_id: accountId, to: recipient, ...payload }),
+    });
+    if (!r.ok) {
+      const errTxt = await r.text().catch(() => '');
+      console.warn('[BOT-OCTUVIA] Error enviando mensaje de bot:', r.status, errTxt.slice(0, 250));
+    }
     return { sent: r.ok, viaOctuvia: true };
   } catch {
     return { sent: false, viaOctuvia: false };
