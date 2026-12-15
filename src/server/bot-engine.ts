@@ -30,12 +30,16 @@ export interface BotButtonOption {
   title: string;
   description?: string;
   next_node_id?: string;
+  next_node_ids?: string[];
 }
 
 export interface BotNode {
   id: string;
   type: BotNodeType;
   label: string;
+  pos_x?: number;
+  pos_y?: number;
+  is_entry?: boolean;
   text?: string;
   header_text?: string;
   footer_text?: string;
@@ -69,6 +73,7 @@ export interface BotNode {
   true_node_id?: string;
   false_node_id?: string;
   next_node_id?: string;
+  next_node_ids?: string[];
   delay_amount?: number;
   delay_unit?: 'minutes' | 'hours' | 'days';
   cancel_on_reply?: boolean;
@@ -432,9 +437,47 @@ function normalizeBotMatch(s: string): string {
     .trim();
 }
 
-function resolveOptionJumpTarget(waitNode: BotNode, customerText: string): string | null {
+function getNodeOutgoingTargets(node: BotNode): string[] {
+  const out: string[] = [];
+  if (Array.isArray(node.next_node_ids)) {
+    for (const id of node.next_node_ids) {
+      if (id && !out.includes(id)) out.push(id);
+    }
+  }
+  if (node.next_node_id && !out.includes(node.next_node_id)) {
+    out.push(node.next_node_id);
+  }
+  return out;
+}
+
+function getButtonOutgoingTargets(b: BotButtonOption): string[] {
+  const out: string[] = [];
+  if (Array.isArray(b.next_node_ids)) {
+    for (const id of b.next_node_ids) {
+      if (id && !out.includes(id)) out.push(id);
+    }
+  }
+  if (b.next_node_id && !out.includes(b.next_node_id)) {
+    out.push(b.next_node_id);
+  }
+  return out;
+}
+
+function hasExplicitGraphEdges(nodes: BotNode[]): boolean {
+  return nodes.some(
+    (n) =>
+      n.is_entry ||
+      Boolean(n.next_node_id) ||
+      (Array.isArray(n.next_node_ids) && n.next_node_ids.length > 0) ||
+      Boolean(n.true_node_id) ||
+      Boolean(n.false_node_id) ||
+      (Array.isArray(n.buttons) && n.buttons.some((b) => Boolean(b.next_node_id) || (Array.isArray(b.next_node_ids) && b.next_node_ids.length > 0)))
+  );
+}
+
+function resolveOptionJumpTargets(waitNode: BotNode, customerText: string): string[] {
   const norm = normalizeBotMatch(customerText);
-  if (!norm) return null;
+  if (!norm) return [];
 
   if (waitNode.type === 'interactive_buttons' || waitNode.type === 'interactive_list') {
     const items = waitNode.buttons || [];
@@ -444,7 +487,7 @@ function resolveOptionJumpTarget(waitNode: BotNode, customerText: string): strin
       const byTitle = b.title && (normalizeBotMatch(b.title) === norm || norm.includes(normalizeBotMatch(b.title)));
       const byNum = norm === String(idx + 1);
       if (byId || byTitle || byNum) {
-        return b.next_node_id ? String(b.next_node_id) : null;
+        return getButtonOutgoingTargets(b);
       }
     }
   } else if (waitNode.type === 'menu_options' && waitNode.option_targets) {
@@ -455,11 +498,16 @@ function resolveOptionJumpTarget(waitNode: BotNode, customerText: string): strin
       const byTitle = opt && (normalizeBotMatch(opt) === norm || norm.includes(normalizeBotMatch(opt)));
       if (byNum || byTitle) {
         const target = waitNode.option_targets[String(idx + 1)] || waitNode.option_targets[opt];
-        return target ? String(target) : null;
+        return target ? [String(target)] : [];
       }
     }
   }
-  return null;
+  return [];
+}
+
+function resolveOptionJumpTarget(waitNode: BotNode, customerText: string): string | null {
+  const list = resolveOptionJumpTargets(waitNode, customerText);
+  return list[0] || null;
 }
 
 function computeFollowupDelayMs(amount?: number, unit?: 'minutes' | 'hours' | 'days'): number {
@@ -540,21 +588,35 @@ export async function handleIncomingMessageForBot(
       }
       vars.last_customer_message = text;
 
-      // Ramificación inteligente por botón / opción de lista / menú
-      const jumpTarget = resolveOptionJumpTarget(waitNode, text);
-      if (jumpTarget === '__end__') {
-        await db.query(
-          `UPDATE bot_sessions SET state = 'completed', variables_json = $1::jsonb, updated_at = CURRENT_TIMESTAMP
-           WHERE conversation_id = $2 AND flow_id = $3`,
-          [JSON.stringify(vars), conversationId, flowId]
-        );
-        return;
-      }
-      if (jumpTarget) {
-        const targetIdx = nodes.findIndex((n) => n.id === jumpTarget);
+      // Ramificación inteligente por botón / opción de lista / menú (soporta múltiples conexiones)
+      const jumpTargets = resolveOptionJumpTargets(waitNode, text);
+      if (jumpTargets.length > 0) {
+        if (jumpTargets[0] === '__end__') {
+          await db.query(
+            `UPDATE bot_sessions SET state = 'completed', variables_json = $1::jsonb, updated_at = CURRENT_TIMESTAMP
+             WHERE conversation_id = $2 AND flow_id = $3`,
+            [JSON.stringify(vars), conversationId, flowId]
+          );
+          return;
+        }
+        // Ejecutar ramas secundarias conectadas al mismo botón
+        for (const extraTarget of jumpTargets.slice(1)) {
+          if (extraTarget === '__end__') continue;
+          const extraIdx = nodes.findIndex((n) => n.id === extraTarget);
+          if (extraIdx >= 0) {
+            await executeBotNodesFromIndex(conv, flowId!, nodes, extraIdx, { ...vars }, text);
+          }
+        }
+        const targetIdx = nodes.findIndex((n) => n.id === jumpTargets[0]);
         startIndex = targetIdx >= 0 ? targetIdx : waitIdx + 1;
       } else {
-        startIndex = waitIdx + 1;
+        const nodeTargets = getNodeOutgoingTargets(waitNode);
+        if (nodeTargets.length > 0) {
+          const targetIdx = nodes.findIndex((n) => n.id === nodeTargets[0]);
+          startIndex = targetIdx >= 0 ? targetIdx : waitIdx + 1;
+        } else {
+          startIndex = waitIdx + 1;
+        }
       }
     } else {
       startIndex = 0;
@@ -611,7 +673,19 @@ export async function handleIncomingMessageForBot(
     flowId = matchedFlow.id;
     nodes = parseJsonArray<BotNode>(matchedFlow.nodes_json);
     vars = { last_customer_message: text };
-    startIndex = 0;
+    const entryIndexes = nodes
+      .map((n, idx) => (n.is_entry ? idx : -1))
+      .filter((idx) => idx >= 0);
+    if (entryIndexes.length > 1) {
+      for (const extraIdx of entryIndexes.slice(1)) {
+        await executeBotNodesFromIndex(conv, flowId, nodes, extraIdx, { ...vars }, text);
+      }
+      startIndex = entryIndexes[0];
+    } else if (entryIndexes.length === 1) {
+      startIndex = entryIndexes[0];
+    } else {
+      startIndex = 0;
+    }
   }
 
   if (!flowId || nodes.length === 0) return;
@@ -1040,17 +1114,31 @@ async function executeBotNodesFromIndex(
       break;
     }
 
-    // Salto explícito al finalizar el paso (para cerrar ramas o redirigir a un paso específico)
-    if (!jumped && node.next_node_id) {
-      if (node.next_node_id === '__end__') {
+    // Salto explícito / múltiples conexiones al finalizar el paso
+    const graphMode = hasExplicitGraphEdges(nodes);
+    const outgoingTargets = getNodeOutgoingTargets(node);
+    if (!jumped && outgoingTargets.length > 0) {
+      if (outgoingTargets[0] === '__end__') {
         finalState = 'completed';
         break;
       }
-      const nextIdx = nodes.findIndex((n) => n.id === node.next_node_id);
+      // Ejecutar destinos adicionales conectados en paralelo desde el mismo nodo
+      for (const extraTarget of outgoingTargets.slice(1)) {
+        if (extraTarget === '__end__') continue;
+        const extraIdx = nodes.findIndex((n) => n.id === extraTarget);
+        if (extraIdx >= 0) {
+          await executeBotNodesFromIndex(conv, flowId, nodes, extraIdx, { ...vars }, text);
+        }
+      }
+      const nextIdx = nodes.findIndex((n) => n.id === outgoingTargets[0]);
       if (nextIdx >= 0) {
         i = nextIdx;
         jumped = true;
       }
+    } else if (!jumped && graphMode) {
+      // En modo grafo visual con conectores explícitos, si el nodo no tiene conector de salida, la rama termina aquí
+      finalState = 'completed';
+      break;
     }
 
     if (!jumped) {

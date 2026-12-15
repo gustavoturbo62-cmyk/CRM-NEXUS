@@ -28,6 +28,7 @@ export interface BotBuilderState {
   simulatorMessages: string[];
   simulatorTranscript: SimulatedTranscriptItem[];
   flowsDrawerOpen?: boolean;
+  triggerDrawerOpen?: boolean;
   canvasZoom?: number;
   loading: boolean;
 }
@@ -311,21 +312,119 @@ function summarizeNode(node: BotNodeItem): string {
   return '';
 }
 
+function ensureGraphLayout(nodes: BotNodeItem[]): BotNodeItem[] {
+  const hasAnyEdges = nodes.some(
+    (n) =>
+      n.is_entry ||
+      Boolean(n.next_node_id) ||
+      (Array.isArray(n.next_node_ids) && n.next_node_ids.length > 0) ||
+      Boolean(n.true_node_id) ||
+      Boolean(n.false_node_id) ||
+      (Array.isArray(n.buttons) && n.buttons.some((b) => Boolean(b.next_node_id) || (Array.isArray(b.next_node_ids) && b.next_node_ids.length > 0)))
+  );
+
+  nodes.forEach((n, idx) => {
+    if (typeof n.pos_x !== 'number' || Number.isNaN(n.pos_x)) {
+      n.pos_x = 240 + idx * 360;
+    }
+    if (typeof n.pos_y !== 'number' || Number.isNaN(n.pos_y)) {
+      n.pos_y = 140;
+    }
+    if (!hasAnyEdges) {
+      if (idx === 0) n.is_entry = true;
+      if (idx < nodes.length - 1 && n.type !== 'end_connection') {
+        n.next_node_ids = [nodes[idx + 1].id];
+        n.next_node_id = nodes[idx + 1].id;
+      }
+    }
+  });
+  return nodes;
+}
+
+function renderNodeInternalPortsHtml(node: BotNodeItem, canEdit: boolean): string {
+  const portAttrs = (kind: string, extra = '', color = '') =>
+    `class="bot-port bot-port-out bot-port-inline ${canEdit ? 'js-bot-port-drag' : ''}" data-port-from="${escapeHtml(node.id)}" data-port-kind="${kind}" ${extra} ${color ? `style="background:${color};"` : ''} title="Arrastra para conectar con otro nodo"`;
+
+  if (node.type === 'interactive_buttons' || node.type === 'interactive_list') {
+    const items = node.buttons || [];
+    if (items.length === 0) return '';
+    return `
+      <div class="bot-node-port-list">
+        ${items
+          .map(
+            (b, idx) => `
+          <div class="bot-node-port-row">
+            <span class="bot-node-port-row-label">${escapeHtml(b.title || `Opción ${idx + 1}`)}</span>
+            <span ${portAttrs('button', `data-btn-idx="${idx}"`, '#4f46e5')}></span>
+          </div>
+        `
+          )
+          .join('')}
+      </div>
+    `;
+  }
+
+  if (node.type === 'cta_url_button') {
+    return `
+      <div class="bot-node-port-list">
+        <div class="bot-node-port-row is-cta">
+          <span class="bot-node-port-row-label">${svgIcon('externalLink', 12)} ${escapeHtml(node.cta_label || 'Abrir enlace')}</span>
+          <span ${portAttrs('next', '', '#2563eb')}></span>
+        </div>
+      </div>
+    `;
+  }
+
+  if (node.type === 'decision_box') {
+    return `
+      <div class="bot-node-port-list">
+        <div class="bot-node-port-row is-true">
+          <span class="bot-node-port-row-label">SI (Se cumple)</span>
+          <span ${portAttrs('true', '', '#10b981')}></span>
+        </div>
+        <div class="bot-node-port-row is-false">
+          <span class="bot-node-port-row-label">NO (No cumple)</span>
+          <span ${portAttrs('false', '', '#ef4444')}></span>
+        </div>
+      </div>
+    `;
+  }
+
+  if (node.type === 'menu_options' && (node.options || []).length > 0) {
+    return `
+      <div class="bot-node-port-list">
+        ${(node.options || [])
+          .map(
+            (opt, idx) => `
+          <div class="bot-node-port-row">
+            <span class="bot-node-port-row-label">${idx + 1}. ${escapeHtml(opt)}</span>
+            <span ${portAttrs('menu_opt', `data-opt-idx="${idx}"`, '#0ea5e9')}></span>
+          </div>
+        `
+          )
+          .join('')}
+      </div>
+    `;
+  }
+
+  return '';
+}
+
 function formatNodeTargetLabel(targetId: string | undefined, nodes: BotNodeItem[]): string {
   if (!targetId) return '';
   if (targetId === '__end__') return 'Fin del flujo';
-  const idx = nodes.findIndex((n) => n.id === targetId);
-  if (idx < 0) return '';
-  return `Paso ${idx + 1}: ${nodes[idx].label || NODE_META[nodes[idx].type]?.title || ''}`;
+  const node = nodes.find((n) => n.id === targetId);
+  if (!node) return '';
+  return node.label || NODE_META[node.type]?.title || 'Nodo';
 }
 
 function renderStepTargetOptions(nodes: BotNodeItem[], currentNodeId: string, selectedTarget?: string): string {
   const opts = [
-    `<option value="" ${!selectedTarget ? 'selected' : ''}>Siguiente paso (automático)</option>`,
+    `<option value="" ${!selectedTarget ? 'selected' : ''}>Sin conexión directa</option>`,
     ...nodes
-      .map((n, idx) => {
+      .map((n) => {
         if (n.id === currentNodeId) return '';
-        const title = `Paso ${idx + 1}: ${escapeHtml(n.label || NODE_META[n.type]?.title || n.type)}`;
+        const title = `${escapeHtml(n.label || NODE_META[n.type]?.title || n.type)} (${escapeHtml(NODE_META[n.type]?.title || n.type)})`;
         return `<option value="${escapeHtml(n.id)}" ${selectedTarget === n.id ? 'selected' : ''}>${title}</option>`;
       })
       .filter(Boolean),
@@ -368,9 +467,73 @@ export function renderBotBuilderModuleHtml(
 ): string {
   const selectedFlow =
     botState.flows.find((f) => f.id === botState.selectedFlowId) || botState.flows[0] || null;
-  const nodes = selectedFlow ? parseNodes(selectedFlow.nodes_json) : [];
+  const nodes = selectedFlow ? ensureGraphLayout(parseNodes(selectedFlow.nodes_json)) : [];
+  if (selectedFlow) selectedFlow.nodes_json = nodes;
   const keywords = selectedFlow ? parseKeywords(selectedFlow.trigger_keywords) : [];
   const selectedNode = nodes.find((n) => n.id === botState.selectedNodeId) || null;
+
+  const triggerLabelMap: Record<string, string> = {
+    keyword: 'Palabras clave',
+    first_message: 'Primer mensaje',
+    always: 'Cualquier mensaje',
+  };
+  const channelLabelMap: Record<string, string> = {
+    all: 'WA / FB / IG',
+    whatsapp: 'WhatsApp',
+    facebook: 'Facebook',
+    instagram: 'Instagram',
+  };
+
+  const triggerPopoverHtml =
+    selectedFlow && botState.triggerDrawerOpen
+      ? `
+      <div class="bot-flows-card-backdrop js-bot-close-trigger-drawer"></div>
+      <div class="bot-trigger-card-drawer" role="dialog" aria-label="Configuración de Disparador">
+        <div class="bot-flows-card-header">
+          <div style="display:flex;align-items:center;gap:0.5rem;">
+            <span class="bot-flows-card-icon">${svgIcon('sliders', 16)}</span>
+            <div>
+              <strong style="font-size:0.93rem;display:block;">Disparador y Canal</strong>
+              <span class="text-muted" style="font-size:0.72rem;">Define cuándo se activa este flujo</span>
+            </div>
+          </div>
+          <button type="button" class="btn-icon-circle js-bot-close-trigger-drawer" aria-label="Cerrar">
+            ${svgIcon('close', 14)}
+          </button>
+        </div>
+        <div class="bot-trigger-drawer-body">
+          <div class="form-group">
+            <label class="form-label">Canal</label>
+            <select id="bot-flow-channel" class="form-select" ${canEdit ? '' : 'disabled'}>
+              <option value="all" ${selectedFlow.channel === 'all' ? 'selected' : ''}>Todos (WA / FB / IG)</option>
+              <option value="whatsapp" ${selectedFlow.channel === 'whatsapp' ? 'selected' : ''}>WhatsApp</option>
+              <option value="facebook" ${selectedFlow.channel === 'facebook' ? 'selected' : ''}>Facebook Messenger</option>
+              <option value="instagram" ${selectedFlow.channel === 'instagram' ? 'selected' : ''}>Instagram Direct</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Disparador</label>
+            <select id="bot-flow-trigger" class="form-select" ${canEdit ? '' : 'disabled'}>
+              <option value="keyword" ${selectedFlow.trigger_type === 'keyword' ? 'selected' : ''}>Palabras clave</option>
+              <option value="first_message" ${selectedFlow.trigger_type === 'first_message' ? 'selected' : ''}>Primer mensaje del cliente</option>
+              <option value="always" ${selectedFlow.trigger_type === 'always' ? 'selected' : ''}>Cualquier mensaje entrante</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Palabras clave (separadas por coma)</label>
+            <input
+              type="text"
+              id="bot-flow-keywords"
+              class="form-control"
+              value="${escapeHtml(keywords.join(', '))}"
+              placeholder="hola, precio, soporte, catalogo"
+              ${canEdit ? '' : 'disabled'}
+            />
+          </div>
+        </div>
+      </div>
+    `
+      : '';
 
   const flowsPopoverHtml = botState.flowsDrawerOpen
     ? `
@@ -468,6 +631,20 @@ export function renderBotBuilderModuleHtml(
                 value="${escapeHtml(selectedFlow.name)}"
                 ${canEdit ? '' : 'disabled'}
               />
+
+              <div style="position:relative;">
+                <button
+                  type="button"
+                  class="bot-flows-trigger-btn bot-trigger-pill-btn ${botState.triggerDrawerOpen ? 'open' : ''} js-bot-toggle-trigger-drawer"
+                  title="Configurar canal, disparador y palabras clave"
+                >
+                  <span class="bot-flows-trigger-icon">${svgIcon('sliders', 14)}</span>
+                  <span>${channelLabelMap[selectedFlow.channel] || selectedFlow.channel} · ${triggerLabelMap[selectedFlow.trigger_type] || selectedFlow.trigger_type}</span>
+                  ${svgIcon('chevronDown', 13)}
+                </button>
+                ${triggerPopoverHtml}
+              </div>
+
               <div class="tabs-bar cx-tabs-compact" role="tablist">
                 <button type="button" role="tab" aria-selected="${botState.activeView === 'builder'}" class="tab-btn ${botState.activeView === 'builder' ? 'active' : ''} js-bot-switch-view" data-view="builder">
                   ${svgIcon('gitBranch', 14)}
@@ -505,39 +682,7 @@ export function renderBotBuilderModuleHtml(
             </div>
           </div>
 
-          <!-- Barra de Disparador / Canal (Campos M3) -->
-          <div class="bot-trigger-bar">
-            <div class="form-group bot-trigger-field">
-              <label class="form-label">Canal</label>
-              <select id="bot-flow-channel" class="form-select" ${canEdit ? '' : 'disabled'}>
-                <option value="all" ${selectedFlow.channel === 'all' ? 'selected' : ''}>Todos (WA / FB / IG)</option>
-                <option value="whatsapp" ${selectedFlow.channel === 'whatsapp' ? 'selected' : ''}>WhatsApp</option>
-                <option value="facebook" ${selectedFlow.channel === 'facebook' ? 'selected' : ''}>Facebook Messenger</option>
-                <option value="instagram" ${selectedFlow.channel === 'instagram' ? 'selected' : ''}>Instagram Direct</option>
-              </select>
-            </div>
-            <div class="form-group bot-trigger-field">
-              <label class="form-label">Disparador</label>
-              <select id="bot-flow-trigger" class="form-select" ${canEdit ? '' : 'disabled'}>
-                <option value="keyword" ${selectedFlow.trigger_type === 'keyword' ? 'selected' : ''}>Palabras clave</option>
-                <option value="first_message" ${selectedFlow.trigger_type === 'first_message' ? 'selected' : ''}>Primer mensaje del cliente</option>
-                <option value="always" ${selectedFlow.trigger_type === 'always' ? 'selected' : ''}>Cualquier mensaje entrante</option>
-              </select>
-            </div>
-            <div class="form-group bot-trigger-field" style="flex:1;min-width:200px;">
-              <label class="form-label">Palabras clave (separadas por coma)</label>
-              <input
-                type="text"
-                id="bot-flow-keywords"
-                class="form-control"
-                value="${escapeHtml(keywords.join(', '))}"
-                placeholder="hola, precio, soporte, catalogo"
-                ${canEdit ? '' : 'disabled'}
-              />
-            </div>
-          </div>
-
-          <!-- Cuerpo: Canvas punteado o Script JSON + Inspector -->
+          <!-- Cuerpo: Lienzo de Nodos 2D con Conectores Arrastrables o Script JSON + Inspector -->
           <div class="bot-workspace-body">
             ${
               botState.activeView === 'script'
@@ -560,45 +705,62 @@ export function renderBotBuilderModuleHtml(
                 `
                 : `
                 <div class="bot-canvas-viewport-wrap">
-                <div class="bot-dotted-canvas bot-dotted-canvas-horizontal" id="bot-horizontal-canvas">
-                  <div class="bot-h-stage" id="bot-h-stage" style="transform:scale(${Number(botState.canvasZoom || 1)});transform-origin:top left;">
-                    <svg class="bot-branch-svg-overlay" id="bot-branch-svg-overlay" aria-hidden="true"></svg>
-                    <div class="bot-flow-chain bot-flow-chain-horizontal">
-                      <!-- Nodo Inicio (Horizontal M3) -->
-                      <div class="bot-start-node-h" title="Inicio del flujo">
+                  ${
+                    canEdit
+                      ? `<div class="bot-canvas-top-actions">
+                          <div style="position:relative;">
+                            <button type="button" class="btn btn-primary btn-sm js-bot-open-insert" data-after-index="${nodes.length - 1}" style="border-radius:999px;box-shadow:0 6px 18px rgba(79,70,229,0.28);">
+                              ${svgIcon('plus', 14)}
+                              <span>Agregar Nodo</span>
+                            </button>
+                            ${botState.insertMenuAfterIndex === nodes.length - 1 ? renderInsertMenuHtml(nodes.length - 1) : ''}
+                          </div>
+                          <span class="bot-canvas-hint-pill">Arrastra nodos para mover · Jala los círculos para conectar · Clic en cable para desconectar</span>
+                         </div>`
+                      : ''
+                  }
+
+                  <div class="bot-dotted-canvas bot-dotted-canvas-horizontal" id="bot-horizontal-canvas">
+                    <div class="bot-h-stage bot-graph-stage" id="bot-h-stage" style="transform:scale(${Number(botState.canvasZoom || 1)});transform-origin:top left;">
+                      <svg class="bot-branch-svg-overlay" id="bot-branch-svg-overlay"></svg>
+
+                      <!-- Nodo Inicio Arrastrable/Conectado -->
+                      <div class="bot-start-node-h bot-graph-node" data-node-id="__start__" style="left:48px;top:175px;" title="Inicio del flujo: jala el conector verde hacia uno o más nodos">
                         <div class="bot-start-flag">
                           ${svgIcon('flag', 18)}
                         </div>
                         <span class="bot-start-label">Inicio</span>
-                        <span class="bot-port bot-port-out" style="background:#10b981;"></span>
-                      </div>
-
-                      <div class="bot-h-connector">
-                        <div class="bot-h-line"></div>
-                        <div class="bot-insert-anchor">
-                          <button type="button" class="bot-plus-btn js-bot-open-insert" data-after-index="-1" title="Insertar paso al inicio">
-                            ${svgIcon('plus', 14)}
-                          </button>
-                          ${botState.insertMenuAfterIndex === -1 ? renderInsertMenuHtml(-1) : ''}
-                        </div>
-                        <div class="bot-h-line bot-h-line-arrow"></div>
+                        <span class="bot-port bot-port-out ${canEdit ? 'js-bot-port-drag' : ''}" data-port-from="__start__" data-port-kind="start" style="background:#10b981;" title="Arrastra para conectar el inicio del flujo"></span>
                       </div>
 
                       ${nodes
-                        .map((node, idx) => {
+                        .map((node) => {
                           const meta = NODE_META[node.type] || NODE_META.bot_says;
                           const isSelected = botState.selectedNodeId === node.id;
-                          const endsBranch = node.type === 'end_connection' || node.next_node_id === '__end__';
+                          const hasInlinePorts =
+                            node.type === 'interactive_buttons' ||
+                            node.type === 'interactive_list' ||
+                            node.type === 'cta_url_button' ||
+                            node.type === 'decision_box' ||
+                            (node.type === 'menu_options' && (node.options || []).length > 0);
                           return `
-                            <div class="bot-node-card bot-node-card-h ${isSelected ? 'selected' : ''} js-bot-select-node" data-node-id="${escapeHtml(node.id)}">
-                              <span class="bot-port bot-port-in"></span>
-                              <span class="bot-port bot-port-out" style="background:${meta.color};"></span>
-                              <div class="bot-node-h-top">
-                                <span class="bot-node-step-pill" style="background:${meta.color};">Paso ${idx + 1}</span>
+                            <div
+                              class="bot-node-card bot-node-card-h bot-graph-node ${isSelected ? 'selected' : ''} js-bot-select-node"
+                              data-node-id="${escapeHtml(node.id)}"
+                              style="left:${Math.round(node.pos_x || 240)}px;top:${Math.round(node.pos_y || 140)}px;"
+                            >
+                              <span class="bot-port bot-port-in js-bot-port-in" data-port-to="${escapeHtml(node.id)}" title="Entrada de conexión"></span>
+                              ${
+                                node.type !== 'end_connection' && !hasInlinePorts
+                                  ? `<span class="bot-port bot-port-out ${canEdit ? 'js-bot-port-drag' : ''}" data-port-from="${escapeHtml(node.id)}" data-port-kind="next" style="background:${meta.color};" title="Arrastra para conectar con uno o más nodos"></span>`
+                                  : ''
+                              }
+                              <div class="bot-node-h-top js-bot-node-drag-handle" data-node-id="${escapeHtml(node.id)}">
+                                <span class="bot-node-accent-dot" style="background:${meta.color};"></span>
                                 <span class="bot-node-type-badge">${meta.title}</span>
                                 ${
                                   canEdit
-                                    ? `<button type="button" class="bot-node-delete bot-node-delete-h js-bot-remove-node" data-node-id="${escapeHtml(node.id)}" title="Eliminar paso">
+                                    ? `<button type="button" class="bot-node-delete bot-node-delete-h js-bot-remove-node" data-node-id="${escapeHtml(node.id)}" title="Eliminar nodo">
                                         ${svgIcon('trash', 13)}
                                       </button>`
                                     : ''
@@ -612,25 +774,14 @@ export function renderBotBuilderModuleHtml(
                                   <strong>${escapeHtml(node.label || meta.title)}</strong>
                                 </div>
                                 <p class="bot-node-summary">${escapeHtml(summarizeNode(node))}</p>
-                                ${renderNodeBranchChipsHtml(node, nodes)}
+                                ${renderNodeInternalPortsHtml(node, canEdit)}
                               </div>
-                            </div>
-                            <div class="bot-h-connector ${endsBranch ? 'is-branch-end' : ''}">
-                              <div class="bot-h-line"></div>
-                              <div class="bot-insert-anchor">
-                                <button type="button" class="bot-plus-btn js-bot-open-insert" data-after-index="${idx}" title="Agregar paso aquí">
-                                  ${svgIcon('plus', 14)}
-                                </button>
-                                ${botState.insertMenuAfterIndex === idx ? renderInsertMenuHtml(idx) : ''}
-                              </div>
-                              <div class="bot-h-line ${idx < nodes.length - 1 ? 'bot-h-line-arrow' : ''}"></div>
                             </div>
                           `;
                         })
                         .join('')}
                     </div>
                   </div>
-                </div>
 
                   <!-- Barra flotante de Zoom y Navegación Horizontal -->
                   <div class="bot-canvas-controls" role="toolbar" aria-label="Controles de lienzo">
@@ -1238,6 +1389,7 @@ export function bindBotBuilderEvents(
   document.querySelector('.js-bot-toggle-flows-drawer')?.addEventListener('click', (e) => {
     e.stopPropagation();
     botState.flowsDrawerOpen = !botState.flowsDrawerOpen;
+    if (botState.flowsDrawerOpen) botState.triggerDrawerOpen = false;
     rerender();
   });
 
@@ -1246,6 +1398,42 @@ export function bindBotBuilderEvents(
       botState.flowsDrawerOpen = false;
       rerender();
     });
+  });
+
+  document.querySelector('.js-bot-toggle-trigger-drawer')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    botState.triggerDrawerOpen = !botState.triggerDrawerOpen;
+    if (botState.triggerDrawerOpen) botState.flowsDrawerOpen = false;
+    rerender();
+  });
+
+  document.querySelectorAll('.js-bot-close-trigger-drawer').forEach((el) => {
+    el.addEventListener('click', () => {
+      botState.triggerDrawerOpen = false;
+      rerender();
+    });
+  });
+
+  // Sincronizar Canal / Disparador / Palabras clave en memoria al editarlos dentro del card desplegable
+  document.getElementById('bot-flow-channel')?.addEventListener('change', (e) => {
+    const flow = getCurrentFlow();
+    if (!flow) return;
+    flow.channel = (e.target as HTMLSelectElement).value as any;
+    rerender();
+  });
+  document.getElementById('bot-flow-trigger')?.addEventListener('change', (e) => {
+    const flow = getCurrentFlow();
+    if (!flow) return;
+    flow.trigger_type = (e.target as HTMLSelectElement).value as any;
+    rerender();
+  });
+  document.getElementById('bot-flow-keywords')?.addEventListener('input', (e) => {
+    const flow = getCurrentFlow();
+    if (!flow) return;
+    flow.trigger_keywords = (e.target as HTMLInputElement).value
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
   });
 
   document.querySelectorAll('.js-bot-select-flow').forEach((btn) => {
@@ -1307,10 +1495,14 @@ export function bindBotBuilderEvents(
       const flow = getCurrentFlow();
       if (!flow) return;
       const type = btn.getAttribute('data-node-type') as BotNodeType;
-      const afterIdx = Number(btn.getAttribute('data-after-index'));
       const nodes = [...parseNodes(flow.nodes_json)];
       const newNode = createDefaultNode(type);
-      nodes.splice(afterIdx + 1, 0, newNode);
+      const maxX = nodes.reduce((acc, n) => Math.max(acc, Number(n.pos_x || 240)), -120);
+      const refY = nodes.length > 0 ? Number(nodes[nodes.length - 1].pos_y || 140) : 140;
+      newNode.pos_x = nodes.length === 0 ? 240 : maxX + 350;
+      newNode.pos_y = refY;
+      if (nodes.length === 0) newNode.is_entry = true;
+      nodes.push(newNode);
       flow.nodes_json = nodes;
       botState.selectedNodeId = newNode.id;
       botState.insertMenuAfterIndex = null;
@@ -1319,9 +1511,14 @@ export function bindBotBuilderEvents(
     });
   });
 
+  let suppressNextNodeClick = false;
   document.querySelectorAll('.js-bot-select-node').forEach((card) => {
     card.addEventListener('click', (e) => {
-      if ((e.target as HTMLElement).closest('.js-bot-remove-node')) return;
+      if (suppressNextNodeClick) {
+        suppressNextNodeClick = false;
+        return;
+      }
+      if ((e.target as HTMLElement).closest('.js-bot-remove-node, .bot-port')) return;
       botState.selectedNodeId = card.getAttribute('data-node-id');
       botState.simulatorOpen = false;
       botState.insertMenuAfterIndex = null;
@@ -1335,7 +1532,27 @@ export function bindBotBuilderEvents(
       const flow = getCurrentFlow();
       if (!flow) return;
       const nodeId = btn.getAttribute('data-node-id');
-      flow.nodes_json = parseNodes(flow.nodes_json).filter((n) => n.id !== nodeId);
+      const remaining = parseNodes(flow.nodes_json)
+        .filter((n) => n.id !== nodeId)
+        .map((n) => {
+          if (n.next_node_id === nodeId) n.next_node_id = '';
+          if (Array.isArray(n.next_node_ids)) n.next_node_ids = n.next_node_ids.filter((id) => id !== nodeId);
+          if (n.true_node_id === nodeId) n.true_node_id = '';
+          if (n.false_node_id === nodeId) n.false_node_id = '';
+          if (Array.isArray(n.buttons)) {
+            n.buttons.forEach((b) => {
+              if (b.next_node_id === nodeId) b.next_node_id = '';
+              if (Array.isArray(b.next_node_ids)) b.next_node_ids = b.next_node_ids.filter((id) => id !== nodeId);
+            });
+          }
+          if (n.option_targets) {
+            for (const k of Object.keys(n.option_targets)) {
+              if (n.option_targets[k] === nodeId) delete n.option_targets[k];
+            }
+          }
+          return n;
+        });
+      flow.nodes_json = remaining;
       if (botState.selectedNodeId === nodeId) botState.selectedNodeId = null;
       rerender();
     });
@@ -1547,10 +1764,12 @@ export function bindBotBuilderEvents(
     const triggerEl = document.getElementById('bot-flow-trigger') as HTMLSelectElement | null;
     const kwEl = document.getElementById('bot-flow-keywords') as HTMLInputElement | null;
 
-    const keywords = (kwEl?.value || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const keywords = kwEl
+      ? kwEl.value
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : parseKeywords(flow.trigger_keywords);
 
     try {
       await apiFetch(`/api/bots/${flow.id}`, {
@@ -1900,7 +2119,7 @@ export function bindBotBuilderEvents(
     });
   });
 
-  // Arrastrar fondo del lienzo para desplazarse horizontalmente con el mouse
+  // Arrastrar fondo del lienzo para desplazarse horizontal/verticalmente con el mouse
   if (canvasEl) {
     let isPanning = false;
     let startX = 0;
@@ -1910,7 +2129,7 @@ export function bindBotBuilderEvents(
 
     canvasEl.addEventListener('mousedown', (e) => {
       const target = e.target as HTMLElement;
-      if (target.closest('.bot-node-card, .bot-plus-btn, .bot-insert-popover, .bot-canvas-controls, button, input, select')) {
+      if (target.closest('.bot-graph-node, .bot-port, .bot-plus-btn, .bot-insert-popover, .bot-canvas-controls, .bot-canvas-top-actions, .js-bot-wire-disconnect, button, input, select')) {
         return;
       }
       isPanning = true;
@@ -1937,102 +2156,374 @@ export function bindBotBuilderEvents(
     });
   }
 
-  // Dibujar conectores curvos SVG (Bézier) para ramificaciones y saltos entre pasos
+  type GraphEdge = {
+    key: string;
+    fromSelector: string;
+    toId: string;
+    color: string;
+    kind: 'start' | 'next' | 'button' | 'true' | 'false' | 'menu_opt';
+    fromId: string;
+    btnIdx?: number;
+    optIdx?: number;
+  };
+
+  const getPortCenter = (el: Element): { x: number; y: number } | null => {
+    if (!stageEl) return null;
+    const zoom = Number(botState.canvasZoom || 1);
+    const stageRect = stageEl.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    return {
+      x: (r.left + r.width / 2 - stageRect.left) / zoom,
+      y: (r.top + r.height / 2 - stageRect.top) / zoom,
+    };
+  };
+
+  const makeBezierPath = (x1: number, y1: number, x2: number, y2: number): string => {
+    const dx = Math.max(60, Math.abs(x2 - x1) * 0.48);
+    return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+  };
+
+  // Dibujar todos los cables curvos SVG entre puertos (soporta múltiples conexiones por puerto)
   const drawHorizontalBranchConnectors = () => {
     const flow = getCurrentFlow();
     if (!flow || !stageEl || !svgOverlay) return;
     const nodes = parseNodes(flow.nodes_json);
-    const zoom = Number(botState.canvasZoom || 1);
-    const stageRect = stageEl.getBoundingClientRect();
-    const width = Math.max(stageEl.scrollWidth, Math.ceil(stageRect.width / zoom));
-    const height = Math.max(stageEl.scrollHeight, Math.ceil(stageRect.height / zoom));
 
+    // Ajustar tamaño del escenario 2D para que todos los nodos y cables quepan con holgura
+    const maxX = nodes.reduce((acc, n) => Math.max(acc, Number(n.pos_x || 240) + 380), 900);
+    const maxY = nodes.reduce((acc, n) => Math.max(acc, Number(n.pos_y || 140) + 360), 620);
+    stageEl.style.width = `${Math.max(maxX, 1100)}px`;
+    stageEl.style.height = `${Math.max(maxY, 640)}px`;
+
+    const width = Math.max(maxX, 1100);
+    const height = Math.max(maxY, 640);
     svgOverlay.setAttribute('width', String(width));
     svgOverlay.setAttribute('height', String(height));
     svgOverlay.setAttribute('viewBox', `0 0 ${width} ${height}`);
 
-    type Edge = { fromId: string; toId: string; label: string; color: string };
-    const edges: Edge[] = [];
-    nodes.forEach((n, idx) => {
-      const nextSequentialId = nodes[idx + 1]?.id || '';
-      if (n.type === 'interactive_buttons' || n.type === 'interactive_list') {
-        for (const b of n.buttons || []) {
-          if (b.next_node_id && b.next_node_id !== '__end__') {
-            edges.push({ fromId: n.id, toId: b.next_node_id, label: b.title || 'Opción', color: '#4f46e5' });
-          }
-        }
+    const edges: GraphEdge[] = [];
+    nodes.forEach((n) => {
+      if (n.is_entry) {
+        edges.push({
+          key: `start|${n.id}`,
+          fromSelector: `.bot-port-out[data-port-from="__start__"]`,
+          toId: n.id,
+          color: '#10b981',
+          kind: 'start',
+          fromId: '__start__',
+        });
       }
-      if (n.type === 'decision_box') {
+
+      if (n.type === 'interactive_buttons' || n.type === 'interactive_list') {
+        (n.buttons || []).forEach((b, idx) => {
+          const targets = Array.from(
+            new Set([...(Array.isArray(b.next_node_ids) ? b.next_node_ids : []), ...(b.next_node_id ? [b.next_node_id] : [])])
+          ).filter((t) => t && t !== '__end__');
+          targets.forEach((toId) => {
+            edges.push({
+              key: `button|${n.id}|${idx}|${toId}`,
+              fromSelector: `.bot-port-out[data-port-from="${CSS.escape(n.id)}"][data-port-kind="button"][data-btn-idx="${idx}"]`,
+              toId,
+              color: '#4f46e5',
+              kind: 'button',
+              fromId: n.id,
+              btnIdx: idx,
+            });
+          });
+        });
+      } else if (n.type === 'decision_box') {
         if (n.true_node_id && n.true_node_id !== '__end__') {
-          edges.push({ fromId: n.id, toId: n.true_node_id, label: 'SI', color: '#10b981' });
+          edges.push({
+            key: `true|${n.id}|${n.true_node_id}`,
+            fromSelector: `.bot-port-out[data-port-from="${CSS.escape(n.id)}"][data-port-kind="true"]`,
+            toId: n.true_node_id,
+            color: '#10b981',
+            kind: 'true',
+            fromId: n.id,
+          });
         }
         if (n.false_node_id && n.false_node_id !== '__end__') {
-          edges.push({ fromId: n.id, toId: n.false_node_id, label: 'NO', color: '#ef4444' });
+          edges.push({
+            key: `false|${n.id}|${n.false_node_id}`,
+            fromSelector: `.bot-port-out[data-port-from="${CSS.escape(n.id)}"][data-port-kind="false"]`,
+            toId: n.false_node_id,
+            color: '#ef4444',
+            kind: 'false',
+            fromId: n.id,
+          });
         }
-      }
-      if (n.next_node_id && n.next_node_id !== '__end__' && n.next_node_id !== nextSequentialId) {
-        edges.push({ fromId: n.id, toId: n.next_node_id, label: 'Luego', color: '#f97316' });
+      } else if (n.type === 'menu_options' && n.option_targets) {
+        (n.options || []).forEach((_opt, idx) => {
+          const toId = n.option_targets?.[String(idx + 1)];
+          if (toId && toId !== '__end__') {
+            edges.push({
+              key: `menu_opt|${n.id}|${idx}|${toId}`,
+              fromSelector: `.bot-port-out[data-port-from="${CSS.escape(n.id)}"][data-port-kind="menu_opt"][data-opt-idx="${idx}"]`,
+              toId,
+              color: '#0ea5e9',
+              kind: 'menu_opt',
+              fromId: n.id,
+              optIdx: idx,
+            });
+          }
+        });
+      } else {
+        const targets = Array.from(
+          new Set([...(Array.isArray(n.next_node_ids) ? n.next_node_ids : []), ...(n.next_node_id ? [n.next_node_id] : [])])
+        ).filter((t) => t && t !== '__end__');
+        const metaColor = NODE_META[n.type]?.color || '#6366f1';
+        targets.forEach((toId) => {
+          edges.push({
+            key: `next|${n.id}|${toId}`,
+            fromSelector: `.bot-port-out[data-port-from="${CSS.escape(n.id)}"][data-port-kind="next"]`,
+            toId,
+            color: metaColor,
+            kind: 'next',
+            fromId: n.id,
+          });
+        });
       }
     });
-
-    if (edges.length === 0) {
-      svgOverlay.innerHTML = '';
-      return;
-    }
 
     const defs = `
       <defs>
-        <marker id="bot-arrow-indigo" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#4f46e5"/></marker>
-        <marker id="bot-arrow-green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#10b981"/></marker>
-        <marker id="bot-arrow-red" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#ef4444"/></marker>
-        <marker id="bot-arrow-orange" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#f97316"/></marker>
+        <marker id="bot-arrow-generic" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+          <path d="M0,1 L8,4.5 L0,8 Z" fill="context-stroke"/>
+        </marker>
       </defs>
     `;
 
-    const paths: string[] = [];
-    edges.forEach((edge, edgeIdx) => {
-      const fromCard = stageEl.querySelector(`.bot-node-card-h[data-node-id="${CSS.escape(edge.fromId)}"]`) as HTMLElement | null;
-      const toCard = stageEl.querySelector(`.bot-node-card-h[data-node-id="${CSS.escape(edge.toId)}"]`) as HTMLElement | null;
-      if (!fromCard || !toCard) return;
+    const pathsHtml: string[] = [];
+    edges.forEach((edge) => {
+      const fromPort = stageEl.querySelector(edge.fromSelector);
+      const toPort = stageEl.querySelector(`.bot-port-in[data-port-to="${CSS.escape(edge.toId)}"]`);
+      if (!fromPort || !toPort) return;
+      const p1 = getPortCenter(fromPort);
+      const p2 = getPortCenter(toPort);
+      if (!p1 || !p2) return;
+      const d = makeBezierPath(p1.x, p1.y, p2.x, p2.y);
 
-      const fRect = fromCard.getBoundingClientRect();
-      const tRect = toCard.getBoundingClientRect();
-
-      const x1 = (fRect.right - stageRect.left) / zoom;
-      const y1 = (fRect.top + fRect.height / 2 - stageRect.top) / zoom;
-      const x2 = (tRect.left - stageRect.left) / zoom;
-      const y2 = (tRect.top + tRect.height / 2 - stageRect.top) / zoom;
-
-      // Alternar arcos arriba / abajo y escalonar altura para evitar solapamientos
-      const lane = Math.floor(edgeIdx / 2) + 1;
-      const archDir = edgeIdx % 2 === 0 ? -1 : 1;
-      const archOffset = archDir * (95 + lane * 36);
-      const midX = (x1 + x2) / 2;
-      const ctrlY = Math.min(y1, y2) + archOffset;
-
-      const markerId =
-        edge.color === '#10b981'
-          ? 'bot-arrow-green'
-          : edge.color === '#ef4444'
-            ? 'bot-arrow-red'
-            : edge.color === '#f97316'
-              ? 'bot-arrow-orange'
-              : 'bot-arrow-indigo';
-
-      const d = `M ${x1} ${y1} C ${x1 + 55} ${ctrlY}, ${x2 - 55} ${ctrlY}, ${x2} ${y2}`;
-      const labelText = edge.label.length > 20 ? `${edge.label.slice(0, 19)}…` : edge.label;
-      const labelW = Math.max(46, labelText.length * 6.8 + 18);
-      const labelY = 0.25 * y1 + 0.5 * ctrlY + 0.25 * y2;
-
-      paths.push(`
-        <path d="${d}" fill="none" stroke="${edge.color}" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#${markerId})" opacity="0.9"/>
-        <rect x="${midX - labelW / 2}" y="${labelY - 11}" width="${labelW}" height="22" rx="11" fill="${edge.color}"/>
-        <text x="${midX}" y="${labelY + 4}" text-anchor="middle" fill="#ffffff" font-size="10.5" font-weight="700" font-family="inherit">${escapeHtml(labelText)}</text>
+      pathsHtml.push(`
+        <g class="bot-wire-group js-bot-wire-disconnect" data-edge-key="${escapeHtml(edge.key)}" style="cursor:pointer;pointer-events:stroke;">
+          <path d="${d}" fill="none" stroke="transparent" stroke-width="14"/>
+          <path class="bot-wire-visible" d="${d}" fill="none" stroke="${edge.color}" stroke-width="2.5" stroke-linecap="round" marker-end="url(#bot-arrow-generic)"/>
+          <title>Clic para desconectar este cable</title>
+        </g>
       `);
     });
 
-    svgOverlay.innerHTML = defs + paths.join('');
+    // Mantener el cable vivo de arrastre si existe
+    const liveWire = svgOverlay.querySelector('#bot-live-drag-wire');
+    svgOverlay.innerHTML = defs + pathsHtml.join('');
+    if (liveWire) svgOverlay.appendChild(liveWire);
+
+    // Clic en cable para desconectar
+    svgOverlay.querySelectorAll('.js-bot-wire-disconnect').forEach((g) => {
+      g.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const key = g.getAttribute('data-edge-key') || '';
+        const parts = key.split('|');
+        const kind = parts[0];
+        const currentFlow = getCurrentFlow();
+        if (!currentFlow) return;
+        const list = parseNodes(currentFlow.nodes_json);
+
+        if (kind === 'start') {
+          const target = list.find((n) => n.id === parts[1]);
+          if (target) target.is_entry = false;
+        } else if (kind === 'next') {
+          const src = list.find((n) => n.id === parts[1]);
+          const toId = parts[2];
+          if (src) {
+            const arr = Array.from(
+              new Set([...(Array.isArray(src.next_node_ids) ? src.next_node_ids : []), ...(src.next_node_id ? [src.next_node_id] : [])])
+            ).filter((id) => id !== toId);
+            src.next_node_ids = arr;
+            src.next_node_id = arr[0] || '';
+          }
+        } else if (kind === 'button') {
+          const src = list.find((n) => n.id === parts[1]);
+          const idx = Number(parts[2]);
+          const toId = parts[3];
+          if (src?.buttons?.[idx]) {
+            const b = src.buttons[idx];
+            const arr = Array.from(
+              new Set([...(Array.isArray(b.next_node_ids) ? b.next_node_ids : []), ...(b.next_node_id ? [b.next_node_id] : [])])
+            ).filter((id) => id !== toId);
+            b.next_node_ids = arr;
+            b.next_node_id = arr[0] || '';
+          }
+        } else if (kind === 'true') {
+          const src = list.find((n) => n.id === parts[1]);
+          if (src) src.true_node_id = '';
+        } else if (kind === 'false') {
+          const src = list.find((n) => n.id === parts[1]);
+          if (src) src.false_node_id = '';
+        } else if (kind === 'menu_opt') {
+          const src = list.find((n) => n.id === parts[1]);
+          const idx = Number(parts[2]);
+          if (src?.option_targets) delete src.option_targets[String(idx + 1)];
+        }
+
+        currentFlow.nodes_json = list;
+        rerender();
+      });
+    });
   };
+
+  // Arrastrar tarjetas de nodos libremente en 2D
+  document.querySelectorAll('.bot-node-card-h').forEach((cardEl) => {
+    const card = cardEl as HTMLElement;
+    card.addEventListener('mousedown', (e) => {
+      const target = e.target as HTMLElement;
+      if (target.closest('.bot-port, .js-bot-remove-node, button, input, select')) return;
+      const nodeId = card.getAttribute('data-node-id');
+      const flow = getCurrentFlow();
+      if (!flow || !nodeId) return;
+      const nodes = parseNodes(flow.nodes_json);
+      const node = nodes.find((n) => n.id === nodeId);
+      if (!node) return;
+
+      const zoom = Number(botState.canvasZoom || 1);
+      const startClientX = e.clientX;
+      const startClientY = e.clientY;
+      const origX = Number(node.pos_x || 240);
+      const origY = Number(node.pos_y || 140);
+      let moved = false;
+
+      const onMove = (ev: MouseEvent) => {
+        const dx = (ev.clientX - startClientX) / zoom;
+        const dy = (ev.clientY - startClientY) / zoom;
+        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
+        if (!moved) return;
+        node.pos_x = Math.max(24, Math.round(origX + dx));
+        node.pos_y = Math.max(24, Math.round(origY + dy));
+        card.style.left = `${node.pos_x}px`;
+        card.style.top = `${node.pos_y}px`;
+        card.classList.add('is-dragging');
+        drawHorizontalBranchConnectors();
+      };
+
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        card.classList.remove('is-dragging');
+        if (moved) {
+          suppressNextNodeClick = true;
+          flow.nodes_json = nodes;
+        }
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  });
+
+  // Jalar conectores desde cualquier puerto de salida (.js-bot-port-drag) y soltar en cualquier nodo
+  document.querySelectorAll('.js-bot-port-drag').forEach((portEl) => {
+    portEl.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!stageEl || !svgOverlay) return;
+
+      const fromId = portEl.getAttribute('data-port-from') || '';
+      const portKind = portEl.getAttribute('data-port-kind') || 'next';
+      const btnIdx = Number(portEl.getAttribute('data-btn-idx') || '-1');
+      const optIdx = Number(portEl.getAttribute('data-opt-idx') || '-1');
+      const startPt = getPortCenter(portEl);
+      if (!startPt) return;
+
+      const zoom = Number(botState.canvasZoom || 1);
+      const ns = 'http://www.w3.org/2000/svg';
+      const livePath = document.createElementNS(ns, 'path');
+      livePath.setAttribute('id', 'bot-live-drag-wire');
+      livePath.setAttribute('fill', 'none');
+      livePath.setAttribute('stroke', '#4f46e5');
+      livePath.setAttribute('stroke-width', '2.8');
+      livePath.setAttribute('stroke-dasharray', '7 5');
+      livePath.setAttribute('stroke-linecap', 'round');
+      svgOverlay.appendChild(livePath);
+
+      let hoveredCard: HTMLElement | null = null;
+
+      const onMove = (ev: MouseEvent) => {
+        const stageRect = stageEl.getBoundingClientRect();
+        const mx = (ev.clientX - stageRect.left) / zoom;
+        const my = (ev.clientY - stageRect.top) / zoom;
+        livePath.setAttribute('d', makeBezierPath(startPt.x, startPt.y, mx, my));
+
+        if (hoveredCard) hoveredCard.classList.remove('is-drop-target');
+        const under = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
+        const card = under?.closest('.bot-node-card-h') as HTMLElement | null;
+        if (card && card.getAttribute('data-node-id') !== fromId) {
+          hoveredCard = card;
+          hoveredCard.classList.add('is-drop-target');
+        } else {
+          hoveredCard = null;
+        }
+      };
+
+      const onUp = (ev: MouseEvent) => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        livePath.remove();
+        if (hoveredCard) hoveredCard.classList.remove('is-drop-target');
+
+        const under = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
+        const targetPort = under?.closest('.bot-port-in') as HTMLElement | null;
+        const targetCard = under?.closest('.bot-node-card-h') as HTMLElement | null;
+        const toId = targetPort?.getAttribute('data-port-to') || targetCard?.getAttribute('data-node-id') || '';
+
+        if (!toId || toId === fromId) return;
+        const flow = getCurrentFlow();
+        if (!flow) return;
+        const nodes = parseNodes(flow.nodes_json);
+
+        if (portKind === 'start') {
+          const targetNode = nodes.find((n) => n.id === toId);
+          if (targetNode) targetNode.is_entry = true;
+        } else {
+          const srcNode = nodes.find((n) => n.id === fromId);
+          if (!srcNode) return;
+          if (portKind === 'next') {
+            const arr = Array.from(
+              new Set([
+                ...(Array.isArray(srcNode.next_node_ids) ? srcNode.next_node_ids : []),
+                ...(srcNode.next_node_id ? [srcNode.next_node_id] : []),
+                toId,
+              ])
+            ).filter((id) => id && id !== '__end__');
+            srcNode.next_node_ids = arr;
+            srcNode.next_node_id = arr[0] || '';
+          } else if (portKind === 'button' && srcNode.buttons?.[btnIdx]) {
+            const b = srcNode.buttons[btnIdx];
+            const arr = Array.from(
+              new Set([
+                ...(Array.isArray(b.next_node_ids) ? b.next_node_ids : []),
+                ...(b.next_node_id ? [b.next_node_id] : []),
+                toId,
+              ])
+            ).filter((id) => id && id !== '__end__');
+            b.next_node_ids = arr;
+            b.next_node_id = arr[0] || '';
+          } else if (portKind === 'true') {
+            srcNode.true_node_id = toId;
+          } else if (portKind === 'false') {
+            srcNode.false_node_id = toId;
+          } else if (portKind === 'menu_opt' && optIdx >= 0) {
+            if (!srcNode.option_targets) srcNode.option_targets = {};
+            srcNode.option_targets[String(optIdx + 1)] = toId;
+          }
+        }
+
+        flow.nodes_json = nodes;
+        rerender();
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  });
 
   requestAnimationFrame(drawHorizontalBranchConnectors);
 }

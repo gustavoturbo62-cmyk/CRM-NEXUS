@@ -11749,3 +11749,201 @@ a,
   min-width: 38px;
   text-align: center;
 }
+
+/* ============================================================================
+   Bot Builder: Collapsible Trigger Card & 2D Interactive Node-Graph Canvas
+   ============================================================================ */
+.bot-trigger-card-drawer {
+  position: absolute;
+  top: calc(100% + 10px);
+  left: 0;
+  width: min(370px, 88vw);
+  background: var(--widget-bg);
+  border: 1px solid var(--widget-border);
+  border-radius: 22px;
+  box-shadow: 0 20px 44px rgba(15, 23, 42, 0.16);
+  z-index: 60;
+  overflow: hidden;
+}
+
+.bot-trigger-drawer-body {
+  padding: 0.9rem 1rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.bot-trigger-drawer-body .form-group {
+  margin: 0;
+}
+
+.bot-trigger-pill-btn {
+  max-width: 240px;
+}
+
+.bot-trigger-pill-btn span:nth-child(2) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Barra superior flotante del lienzo 2D (+ Agregar Nodo + pista rápida) */
+.bot-canvas-top-actions {
+  position: absolute;
+  top: 0.9rem;
+  left: 1rem;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.bot-canvas-top-actions .bot-insert-popover {
+  top: calc(100% + 10px);
+  left: 0;
+  transform: none;
+  z-index: 60;
+}
+
+.bot-canvas-hint-pill {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--widget-bg) 88%, transparent);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--widget-border);
+  padding: 0.32rem 0.75rem;
+  border-radius: 999px;
+}
+
+/* Escenario 2D libre para nodos arrastrables */
+.bot-graph-stage {
+  position: relative;
+  display: block !important;
+  padding: 0 !important;
+  min-width: 1100px;
+  min-height: 640px;
+}
+
+.bot-graph-node {
+  position: absolute !important;
+  z-index: 5;
+}
+
+.bot-node-card-h.is-dragging {
+  z-index: 30;
+  cursor: grabbing;
+  box-shadow: 0 20px 44px rgba(15, 23, 42, 0.18) !important;
+}
+
+.bot-node-card-h.is-drop-target {
+  border-color: var(--primary) !important;
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--primary) 26%, transparent), 0 14px 32px rgba(79, 70, 229, 0.2) !important;
+}
+
+.bot-node-card-h.is-drop-target .bot-port-in {
+  background: var(--primary) !important;
+  transform: translateY(-50%) scale(1.35);
+}
+
+.bot-node-h-top {
+  cursor: grab;
+}
+
+.bot-node-accent-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+/* Puertos de salida interactivos (fáciles de jalar) */
+.bot-port-out {
+  width: 14px;
+  height: 14px;
+  right: -7px;
+  cursor: crosshair;
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
+}
+
+.bot-port-out:hover {
+  transform: translateY(-50%) scale(1.35);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--primary) 28%, transparent);
+}
+
+.bot-port-in {
+  width: 13px;
+  height: 13px;
+  left: -6.5px;
+  transition: transform 0.14s ease, background 0.14s ease;
+}
+
+/* Filas de conectores internos para Botones, Listas, CTA, Decisiones SI/NO */
+.bot-node-port-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-top: 0.45rem;
+  padding-top: 0.45rem;
+  border-top: 1px dashed var(--widget-border);
+}
+
+.bot-node-port-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.36rem 0.7rem;
+  margin-right: -0.95rem;
+  padding-right: 1.1rem;
+  border-radius: 10px 0 0 10px;
+  background: color-mix(in srgb, var(--primary) 7%, var(--surface-subtle));
+  border: 1px solid color-mix(in srgb, var(--primary) 18%, var(--widget-border));
+  border-right: none;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.bot-node-port-row.is-cta {
+  background: color-mix(in srgb, #2563eb 10%, var(--surface-subtle));
+  border-color: color-mix(in srgb, #2563eb 26%, var(--widget-border));
+  color: #1d4ed8;
+}
+
+.bot-node-port-row.is-true {
+  background: color-mix(in srgb, #10b981 10%, var(--surface-subtle));
+  border-color: color-mix(in srgb, #10b981 26%, var(--widget-border));
+  color: #059669;
+}
+
+.bot-node-port-row.is-false {
+  background: color-mix(in srgb, #ef4444 10%, var(--surface-subtle));
+  border-color: color-mix(in srgb, #ef4444 26%, var(--widget-border));
+  color: #dc2626;
+}
+
+.bot-node-port-row-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-port-inline {
+  right: -7px !important;
+  top: 50% !important;
+}
+
+/* Cables SVG interactivos (hover rojo para desconectar con clic) */
+.bot-wire-group .bot-wire-visible {
+  transition: stroke 0.14s ease, stroke-width 0.14s ease;
+}
+
+.bot-wire-group:hover .bot-wire-visible {
+  stroke: #ef4444 !important;
+  stroke-width: 3.6 !important;
+}

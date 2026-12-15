@@ -335,12 +335,16 @@ export interface BotButtonOption {
   title: string;
   description?: string;
   next_node_id?: string;
+  next_node_ids?: string[];
 }
 
 export interface BotNodeItem {
   id: string;
   type: BotNodeType;
   label: string;
+  pos_x?: number;
+  pos_y?: number;
+  is_entry?: boolean;
   text?: string;
   header_text?: string;
   footer_text?: string;
@@ -374,6 +378,7 @@ export interface BotNodeItem {
   true_node_id?: string;
   false_node_id?: string;
   next_node_id?: string;
+  next_node_ids?: string[];
   delay_amount?: number;
   delay_unit?: 'minutes' | 'hours' | 'days';
   cancel_on_reply?: boolean;
