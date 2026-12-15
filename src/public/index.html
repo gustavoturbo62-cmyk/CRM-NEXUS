@@ -2,7 +2,7 @@
 <html lang="es">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
   <!-- MANDATORY: Declare support for both light and dark themes -->
   <meta name="color-scheme" content="light dark" />
   <script>
@@ -11,14 +11,16 @@
     } catch (e) {}
   </script>
   <meta name="theme-color" id="dynamic-theme-color" content="#4f46e5" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" id="dynamic-apple-title" content="NexusCRM Cloud" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>NexusCRM Cloud — Sistema SaaS Profesional</title>
 
   <!-- PWA Manifest & Dynamic Icons -->
   <link rel="manifest" id="dynamic-manifest" href="/manifest.webmanifest" />
-  <link rel="icon" id="dynamic-favicon" type="image/svg+xml" href="/default-icon.svg" />
-  <link rel="apple-touch-icon" id="dynamic-apple-icon" href="/default-icon.svg" />
+  <link rel="icon" id="dynamic-favicon" href="/favicon.ico" />
+  <link rel="apple-touch-icon" id="dynamic-apple-icon" href="/favicon.ico" />
 
   <!-- Tipografías Oficiales: Space Grotesk, Inter, Plus Jakarta Sans -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />

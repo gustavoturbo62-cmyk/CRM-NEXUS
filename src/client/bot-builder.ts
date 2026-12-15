@@ -1,6 +1,14 @@
 import { BotFlowItem, BotNodeItem, BotNodeType, UserItem, CrmTagItem } from './types';
 import { svgIcon, IconName } from './icons';
 import { showSystemToast, showSystemConfirmModal, showSystemFormModal } from './theme-engine';
+import {
+  AiBotWorkspaceState,
+  createInitialAiBotWorkspaceState,
+  loadAiKnowledgeAndAgents,
+  renderKnowledgeBaseTabHtml,
+  renderAiAgentTabHtml,
+  bindAiKnowledgeAndAgentEvents,
+} from './ai-knowledge-ui';
 
 export interface SimulatedTranscriptItem {
   sender: 'customer' | 'bot' | 'system';
@@ -18,6 +26,8 @@ export interface SimulatedTranscriptItem {
 }
 
 export interface BotBuilderState {
+  activeModuleTab: 'flows' | 'knowledge' | 'ai-agent';
+  aiWorkspace: AiBotWorkspaceState;
   flows: BotFlowItem[];
   selectedFlowId: number | null;
   activeView: 'builder' | 'script';
@@ -35,6 +45,8 @@ export interface BotBuilderState {
 
 export function createInitialBotBuilderState(): BotBuilderState {
   return {
+    activeModuleTab: 'flows',
+    aiWorkspace: createInitialAiBotWorkspaceState(),
     flows: [],
     selectedFlowId: null,
     activeView: 'builder',
@@ -111,6 +123,7 @@ const NODE_META: Record<
   decision_box: { title: 'Caja de Decisión', badge: 'Flow Action', color: '#8b5cf6', icon: 'gitBranch', category: 'Flow Action' },
   wait_followup: { title: 'Seguimiento / Espera', badge: 'Follow-up', color: '#f97316', icon: 'clock', category: 'Flow Action' },
   custom_field: { title: 'Guardar Campo', badge: 'Flow Action', color: '#64748b', icon: 'sliders', category: 'Flow Action' },
+  ai_agent: { title: 'Agente IA (Conversacional)', badge: 'IA + RAG', color: '#7c3aed', icon: 'sparkles', category: 'Action' },
   end_connection: { title: 'Finalizar Flujo', badge: 'Flow Action', color: '#ef4444', icon: 'xCircle', category: 'Flow Action' },
 };
 
@@ -249,6 +262,15 @@ function createDefaultNode(type: BotNodeType): BotNodeItem {
       return { id, type, label: 'Crear/Mover Lead', stage_slug: 'in_discussion', deal_amount: 0 };
     case 'custom_field':
       return { id, type, label: 'Guardar Dato', field_name: 'interes', variable: 'respuesta_cliente' };
+    case 'ai_agent':
+      return {
+        id,
+        type,
+        label: 'Agente IA Conversacional',
+        ai_agent_id: null,
+        ai_instructions: 'Responde dudas del cliente usando la Base de Conocimientos y deriva a un asesor si solicita atención humana.',
+        ai_keep_conversing: true,
+      };
     case 'end_connection':
       return { id, type, label: 'Cerrar Flujo', text: 'Gracias por comunicarte con nosotros.', trigger_survey: true };
   }
@@ -330,6 +352,11 @@ function summarizeNode(node: BotNodeItem): string {
   if (node.type === 'add_tag') return `Etiqueta: ${node.tag_name || 'Sin definir'}`;
   if (node.type === 'move_pipeline') return `Etapa CRM: ${node.stage_slug || 'new'}`;
   if (node.type === 'custom_field') return `Campo "${node.field_name || ''}" ← {{${node.variable || ''}}}`;
+  if (node.type === 'ai_agent') {
+    return node.ai_keep_conversing !== false
+      ? 'Conversación libre con IA + Base de Conocimientos'
+      : 'Respuesta única con IA + Base de Conocimientos';
+  }
   if (node.type === 'end_connection') return node.trigger_survey ? 'Finaliza y envía encuesta' : 'Finaliza conversación';
   return '';
 }
@@ -611,8 +638,49 @@ export function renderBotBuilderModuleHtml(
     `
     : '';
 
+  const moduleTab = botState.activeModuleTab || 'flows';
+  const moduleTabsHtml = `
+    <div class="tabs-bar" role="tablist" aria-label="Secciones de Chatbot e IA" style="margin-bottom:0.75rem;">
+      <button type="button" role="tab" aria-selected="${moduleTab === 'flows'}"
+        class="tab-btn ${moduleTab === 'flows' ? 'active' : ''} js-bot-module-tab" data-bot-tab="flows">
+        ${svgIcon('gitBranch', 15)}
+        <span>1. Flujos Visuales</span>
+      </button>
+      <button type="button" role="tab" aria-selected="${moduleTab === 'knowledge'}"
+        class="tab-btn ${moduleTab === 'knowledge' ? 'active' : ''} js-bot-module-tab" data-bot-tab="knowledge">
+        ${svgIcon('folder', 15)}
+        <span>2. Base de Conocimientos</span>
+      </button>
+      <button type="button" role="tab" aria-selected="${moduleTab === 'ai-agent'}"
+        class="tab-btn ${moduleTab === 'ai-agent' ? 'active' : ''} js-bot-module-tab" data-bot-tab="ai-agent">
+        ${svgIcon('sparkles', 15)}
+        <span>3. Agente IA Conversacional</span>
+      </button>
+    </div>
+  `;
+
+  if (moduleTab === 'knowledge') {
+    return `
+      <div class="config-module-container">
+        ${moduleTabsHtml}
+        ${renderKnowledgeBaseTabHtml(botState.aiWorkspace)}
+      </div>
+    `;
+  }
+
+  if (moduleTab === 'ai-agent') {
+    return `
+      <div class="config-module-container">
+        ${moduleTabsHtml}
+        ${renderAiAgentTabHtml(botState.aiWorkspace)}
+      </div>
+    `;
+  }
+
   return `
-    <div class="cx-module-shell bot-builder-shell bot-builder-fullwidth">
+    <div style="display:flex;flex-direction:column;height:100%;min-height:0;">
+      <div style="padding:0.6rem 0.9rem 0;">${moduleTabsHtml}</div>
+      <div class="cx-module-shell bot-builder-shell bot-builder-fullwidth" style="flex:1;min-height:0;">
       <!-- Área Principal del Builder (100% Ancho, con Card Abrible de Flujos) -->
       <section class="bot-canvas-workspace">
         ${
@@ -1439,6 +1507,45 @@ export function renderBotBuilderModuleHtml(
                     }
 
                     ${
+                      selectedNode.type === 'ai_agent'
+                        ? `
+                        <div class="m3-prop-card" style="margin-top:0.4rem;">
+                          <label class="m3-field-card-label">
+                            ${svgIcon('sparkles', 13)}
+                            <span>Agente IA asignado</span>
+                          </label>
+                          <select class="form-select js-node-prop" data-prop="ai_agent_id" ${canEdit ? '' : 'disabled'}>
+                            <option value="">Usar Agente IA activo del canal</option>
+                            ${botState.aiWorkspace.agents
+                              .map(
+                                (ag) =>
+                                  `<option value="${ag.id}" ${Number(selectedNode.ai_agent_id) === ag.id ? 'selected' : ''}>${escapeHtml(
+                                    ag.name
+                                  )}</option>`
+                              )
+                              .join('')}
+                          </select>
+                        </div>
+                        <div class="m3-prop-card" style="margin-top:0.4rem;">
+                          <label class="m3-field-card-label">
+                            ${svgIcon('fileText', 13)}
+                            <span>Instrucciones adicionales para este paso</span>
+                          </label>
+                          <textarea class="form-control js-node-prop" data-prop="ai_instructions" rows="3" placeholder="Ej. Responde dudas de precios y ofrece agendar una demo..." ${
+                            canEdit ? '' : 'disabled'
+                          }>${escapeHtml(selectedNode.ai_instructions || '')}</textarea>
+                        </div>
+                        <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;margin-top:0.5rem;">
+                          <input type="checkbox" class="js-node-prop-bool" data-prop="ai_keep_conversing" ${
+                            selectedNode.ai_keep_conversing !== false ? 'checked' : ''
+                          } ${canEdit ? '' : 'disabled'} />
+                          <span>Mantener chat conversacional continuo con IA hasta derivar a asesor</span>
+                        </label>
+                        `
+                        : ''
+                    }
+
+                    ${
                       selectedNode.type === 'end_connection'
                         ? `
                         <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;margin-top:0.5rem;">
@@ -1471,6 +1578,7 @@ export function renderBotBuilderModuleHtml(
         `
         }
       </section>
+      </div>
     </div>
   `;
 }
@@ -1481,6 +1589,39 @@ export function bindBotBuilderEvents(
   rerender: () => void,
   reloadFlows: () => Promise<void>
 ): void {
+  // Cambiar entre pestañas internas: Flujos Visuales | Base de Conocimientos | Agente IA
+  document.querySelectorAll('.js-bot-module-tab').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const tab = btn.getAttribute('data-bot-tab') as BotBuilderState['activeModuleTab'];
+      if (!tab || tab === botState.activeModuleTab) return;
+      botState.activeModuleTab = tab;
+      rerender();
+      if ((tab === 'knowledge' || tab === 'ai-agent') && !botState.aiWorkspace.loaded) {
+        try {
+          await loadAiKnowledgeAndAgents(botState.aiWorkspace, apiFetch);
+          rerender();
+        } catch (err) {
+          showSystemToast('Error cargando datos de IA', (err as Error).message, 'danger');
+        }
+      }
+    });
+  });
+
+  if (botState.activeModuleTab === 'knowledge' || botState.activeModuleTab === 'ai-agent') {
+    if (!botState.aiWorkspace.loaded && !botState.aiWorkspace.loading) {
+      loadAiKnowledgeAndAgents(botState.aiWorkspace, apiFetch)
+        .then(() => rerender())
+        .catch(() => {});
+    }
+    bindAiKnowledgeAndAgentEvents(botState.aiWorkspace, apiFetch, rerender);
+    return;
+  }
+
+  // Cargar lista de Agentes IA en segundo plano para el selector del nodo ai_agent
+  if (!botState.aiWorkspace.loaded && !botState.aiWorkspace.loading) {
+    loadAiKnowledgeAndAgents(botState.aiWorkspace, apiFetch).catch(() => {});
+  }
+
   const getCurrentFlow = () =>
     botState.flows.find((f) => f.id === botState.selectedFlowId) || botState.flows[0] || null;
 

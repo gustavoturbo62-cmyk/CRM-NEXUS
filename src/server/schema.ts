@@ -283,6 +283,14 @@ export async function initializeSchema(): Promise<void> {
     ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS r2_public_url TEXT NOT NULL DEFAULT '';
     ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS master_panel_url TEXT NOT NULL DEFAULT '';
     ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS master_instance_key TEXT NOT NULL DEFAULT '';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_enabled BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_provider VARCHAR(30) NOT NULL DEFAULT 'gemini';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_api_key TEXT NOT NULL DEFAULT '';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_base_url TEXT NOT NULL DEFAULT '';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_model VARCHAR(80) NOT NULL DEFAULT 'gemini-2.5-flash';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_embedding_model VARCHAR(80) NOT NULL DEFAULT 'gemini-embedding-001';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_temperature NUMERIC(3, 2) NOT NULL DEFAULT 0.40;
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_max_tokens INTEGER NOT NULL DEFAULT 600;
     ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS latest_available_version VARCHAR(40) NOT NULL DEFAULT '1.0.0';
     ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS latest_release_notes TEXT NOT NULL DEFAULT '';
     ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS delivery_status VARCHAR(20) NOT NULL DEFAULT 'read';
@@ -445,7 +453,65 @@ export async function initializeSchema(): Promise<void> {
       created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
 
+    -- =========================================================================
+    -- MÓDULO IA CONVERSACIONAL Y BASE DE CONOCIMIENTOS (RAG Híbrido)
+    -- =========================================================================
+    CREATE TABLE IF NOT EXISTS ai_knowledge_bases (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(160) NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      is_active BOOLEAN NOT NULL DEFAULT true,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS ai_knowledge_documents (
+      id SERIAL PRIMARY KEY,
+      kb_id INTEGER NOT NULL REFERENCES ai_knowledge_bases(id) ON DELETE CASCADE,
+      title VARCHAR(200) NOT NULL,
+      source_type VARCHAR(30) NOT NULL DEFAULT 'text', -- 'text' | 'faq' | 'file' | 'url'
+      source_url TEXT NOT NULL DEFAULT '',
+      raw_content TEXT NOT NULL DEFAULT '',
+      metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+      status VARCHAR(20) NOT NULL DEFAULT 'ready', -- 'ready' | 'processing' | 'error'
+      chunk_count INTEGER NOT NULL DEFAULT 0,
+      char_count INTEGER NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS ai_knowledge_chunks (
+      id SERIAL PRIMARY KEY,
+      document_id INTEGER NOT NULL REFERENCES ai_knowledge_documents(id) ON DELETE CASCADE,
+      kb_id INTEGER NOT NULL REFERENCES ai_knowledge_bases(id) ON DELETE CASCADE,
+      chunk_index INTEGER NOT NULL DEFAULT 0,
+      content TEXT NOT NULL,
+      keywords_text TEXT NOT NULL DEFAULT '',
+      embedding_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS ai_bot_agents (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(160) NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      is_active BOOLEAN NOT NULL DEFAULT false,
+      channel VARCHAR(30) NOT NULL DEFAULT 'all', -- 'all' | 'whatsapp' | 'facebook' | 'instagram' | 'tiktok'
+      system_prompt TEXT NOT NULL DEFAULT '',
+      tone VARCHAR(30) NOT NULL DEFAULT 'profesional', -- 'profesional' | 'amigable' | 'comercial' | 'soporte'
+      kb_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      history_window INTEGER NOT NULL DEFAULT 12,
+      fallback_message TEXT NOT NULL DEFAULT 'Gracias por tu consulta. No encontré esa información exacta en mi base de conocimientos, pero puedo conectarte con un asesor ahora mismo.',
+      handoff_keywords_json JSONB NOT NULL DEFAULT '["asesor","humano","agente","persona","llamar","reclamo"]'::jsonb,
+      auto_handoff_enabled BOOLEAN NOT NULL DEFAULT true,
+      auto_ticket_enabled BOOLEAN NOT NULL DEFAULT false,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
     -- Índices críticos para rendimiento y deduplicación atómica
+    CREATE INDEX IF NOT EXISTS idx_ai_kb_docs_kb_id ON ai_knowledge_documents(kb_id);
+    CREATE INDEX IF NOT EXISTS idx_ai_kb_chunks_kb_id ON ai_knowledge_chunks(kb_id, document_id);
     CREATE INDEX IF NOT EXISTS idx_omnichannel_messages_conv_id
       ON omnichannel_messages(conversation_id, id);
     CREATE INDEX IF NOT EXISTS idx_omnichannel_conversations_updated
@@ -823,5 +889,33 @@ export async function initializeSchema(): Promise<void> {
        ('Recomendación de Marca (NPS)', 'nps', 'Del 0 al 10, ¿qué tan probable es que nos recomiendes a un colega?', true, false),
        ('Facilidad de Resolución (CES)', 'ces', 'Del 1 al 10, ¿qué tan fácil fue resolver tu solicitud con nosotros?', true, false)`
     );
+  }
+
+  // Sembrar Base de Conocimientos y Agente IA inicial (inactivo por defecto)
+  const kbCheck = await db.query('SELECT COUNT(*) as count FROM ai_knowledge_bases');
+  if (Number(kbCheck.rows[0]?.count ?? 0) === 0) {
+    const kbIns = await db.query<{ id: number }>(
+      `INSERT INTO ai_knowledge_bases (name, description, is_active)
+       VALUES ($1, $2, true) RETURNING id`,
+      [
+        'Base General de la Empresa',
+        'Información general de productos, servicios, precios, horarios y preguntas frecuentes.',
+      ]
+    );
+    const defaultKbId = kbIns.rows[0].id;
+
+    const agentCheck = await db.query('SELECT COUNT(*) as count FROM ai_bot_agents');
+    if (Number(agentCheck.rows[0]?.count ?? 0) === 0) {
+      await db.query(
+        `INSERT INTO ai_bot_agents (name, description, is_active, channel, system_prompt, tone, kb_ids_json)
+         VALUES ($1, $2, false, 'all', $3, 'profesional', $4::jsonb)`,
+        [
+          'Asistente Conversacional IA',
+          'Atiende dudas de clientes en lenguaje natural usando la Base de Conocimientos y deriva a un asesor cuando es necesario.',
+          'Eres el asistente virtual oficial de la empresa. Responde de forma clara, breve y cordial en español usando únicamente la información de la Base de Conocimientos proporcionada. No inventes precios, políticas ni fechas. Si no tienes la respuesta o el cliente pide hablar con una persona, ofrece derivarlo a un asesor humano.',
+          JSON.stringify([defaultKbId]),
+        ]
+      );
+    }
   }
 }

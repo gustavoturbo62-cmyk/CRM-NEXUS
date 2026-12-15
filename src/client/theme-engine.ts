@@ -135,21 +135,70 @@ export function applyGlobalSystemRules(settings?: Partial<SystemSettings> | null
     toastHost.setAttribute('data-position', getResolvedToastPosition());
   }
 
-  // 6. Dynamic Favicon, PWA Apple Touch Icon, Title & Theme Color
-  document.title = `${s.commercial_name || 'NexusCRM'} — Sistema SaaS Profesional`;
+  // 6. Dynamic Favicon, PWA Apple Touch Icon, Manifest, Title & Theme Color
+  const detectClientImageMime = (url: string): string => {
+    const clean = (url || '').trim();
+    const dataMatch = /^data:(image\/[a-zA-Z0-9.+-]+);/i.exec(clean);
+    if (dataMatch) return dataMatch[1].toLowerCase();
+    const withoutQuery = clean.split('?')[0].split('#')[0].toLowerCase();
+    if (withoutQuery.endsWith('.png')) return 'image/png';
+    if (withoutQuery.endsWith('.jpg') || withoutQuery.endsWith('.jpeg')) return 'image/jpeg';
+    if (withoutQuery.endsWith('.webp')) return 'image/webp';
+    if (withoutQuery.endsWith('.ico')) return 'image/x-icon';
+    if (withoutQuery.endsWith('.svg')) return 'image/svg+xml';
+    return 'image/png';
+  };
+
+  const brandName = s.commercial_name || 'NexusCRM';
+  const versionStamp = s.updated_at ? String(new Date(s.updated_at).getTime()) : '1';
+  const withVersion = (url: string): string => {
+    if (!url || url.startsWith('data:')) return url;
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}v=${encodeURIComponent(versionStamp)}`;
+  };
+
+  document.title = `${brandName} — Sistema SaaS Profesional`;
+
+  const resolvedFavicon = s.favicon_url || s.pwa_logo_url || '/default-icon.svg';
+  const resolvedPwaIcon = s.pwa_logo_url || s.favicon_url || '/default-icon.svg';
+
   const faviconEl = document.getElementById('dynamic-favicon') as HTMLLinkElement | null;
-  if (faviconEl && s.favicon_url) {
-    faviconEl.href = s.favicon_url;
-    faviconEl.type = s.favicon_url.startsWith('data:image/png') ? 'image/png' : 'image/svg+xml';
+  if (faviconEl) {
+    faviconEl.href = withVersion(resolvedFavicon);
+    faviconEl.type = detectClientImageMime(resolvedFavicon);
   }
   const appleIconEl = document.getElementById('dynamic-apple-icon') as HTMLLinkElement | null;
-  if (appleIconEl && s.pwa_logo_url) {
-    appleIconEl.href = s.pwa_logo_url;
+  if (appleIconEl) {
+    appleIconEl.href = withVersion(resolvedPwaIcon);
   }
+  const appleTitleMeta = document.getElementById('dynamic-apple-title') as HTMLMetaElement | null;
+  if (appleTitleMeta) {
+    appleTitleMeta.content = brandName;
+  }
+  const manifestEl = document.getElementById('dynamic-manifest') as HTMLLinkElement | null;
+  if (manifestEl) {
+    const nextManifestHref = `/manifest.webmanifest?v=${encodeURIComponent(versionStamp)}`;
+    if (manifestEl.getAttribute('href') !== nextManifestHref) {
+      manifestEl.setAttribute('href', nextManifestHref);
+    }
+  }
+  const isDarkScheme = getCurrentResolvedScheme() === 'dark';
+  const systemBarBg = isDarkScheme
+    ? s.widget_bg_dark || s.page_bg_dark || '#090d16'
+    : s.widget_bg_light || s.page_bg_light || '#f8fafc';
+
   const themeColorMeta = document.getElementById('dynamic-theme-color') as HTMLMetaElement | null;
   if (themeColorMeta) {
-    themeColorMeta.content = getCurrentResolvedScheme() === 'dark' ? s.btn_bg_dark : s.btn_bg_light;
+    themeColorMeta.content = systemBarBg;
   }
+
+  // Sincronización inteligente de barra superior (status bar) y barra inferior (navigation bar) en APK Android
+  try {
+    const androidBridge = (window as any).NexusAndroidBridge;
+    if (androidBridge && typeof androidBridge.syncSystemBars === 'function') {
+      androidBridge.syncSystemBars(systemBarBg, isDarkScheme);
+    }
+  } catch {}
 }
 
 // Color Scheme Management (follows modern-web-guidance `dark-mode` & `dark-mode-toggle`)

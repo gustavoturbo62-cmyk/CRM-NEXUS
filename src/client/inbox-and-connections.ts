@@ -3343,6 +3343,76 @@ export function renderTabConnectionsHtml(
         </div>
       </div>
 
+      <!-- Motor de Inteligencia Artificial (Multi-Proveedor LLM — Exclusivo Modo Dios) -->
+      <div class="crm-widget" style="display:flex;flex-direction:column;gap:0.9rem;border-radius:var(--radius-xl);">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:0.65rem;">
+            <span class="wa-mode-icon" style="background:color-mix(in srgb, var(--widget-accent) 16%, transparent);color:var(--widget-accent);">
+              ${svgIcon('sparkles', 20)}
+            </span>
+            <div>
+              <strong style="font-size:0.98rem;">Motor de Inteligencia Artificial (Bot Conversacional + RAG)</strong>
+              <p class="text-muted" style="font-size:0.78rem;margin:0;">
+                Conecta Google Gemini, OpenAI o cualquier proveedor compatible (Groq, OpenRouter, Ollama) para respuestas conversacionales con Base de Conocimientos.
+              </p>
+            </div>
+          </div>
+          <label style="display:flex;align-items:center;gap:0.5rem;cursor:pointer;">
+            <input type="checkbox" id="conn-ai-enabled" ${conn.ai_enabled ? 'checked' : ''} ${disabledAttr} />
+            <span class="badge ${conn.ai_enabled && conn.ai_api_key ? 'badge-success' : 'badge-neutral'}">
+              ${conn.ai_enabled && conn.ai_api_key ? 'IA Activa' : 'Inactiva'}
+            </span>
+          </label>
+        </div>
+
+        <div class="crm-grid-2" style="gap:0.85rem;">
+          <div>
+            <label class="form-label" for="conn-ai-provider">Proveedor de IA</label>
+            <select id="conn-ai-provider" class="form-control" ${disabledAttr}>
+              <option value="gemini" ${(conn.ai_provider || 'gemini') === 'gemini' ? 'selected' : ''}>Google Gemini (Recomendado)</option>
+              <option value="openai" ${conn.ai_provider === 'openai' ? 'selected' : ''}>OpenAI (GPT-4o / GPT-4o-mini)</option>
+              <option value="openai_compatible" ${conn.ai_provider === 'openai_compatible' ? 'selected' : ''}>Compatible OpenAI (Groq / OpenRouter / Ollama)</option>
+            </select>
+          </div>
+          <div>
+            <label class="form-label" for="conn-ai-api-key">API Key del Proveedor IA</label>
+            <input type="password" id="conn-ai-api-key" class="form-control" placeholder="AIza... / sk-..." value="${conn.ai_api_key || ''}" ${disabledAttr} />
+          </div>
+          <div>
+            <label class="form-label" for="conn-ai-model">Modelo Conversacional (Chat)</label>
+            <input type="text" id="conn-ai-model" class="form-control" placeholder="gemini-2.5-flash o gpt-4o-mini" value="${conn.ai_model || 'gemini-2.5-flash'}" ${disabledAttr} />
+          </div>
+          <div>
+            <label class="form-label" for="conn-ai-embedding-model">Modelo de Embeddings (Base de Conocimientos)</label>
+            <input type="text" id="conn-ai-embedding-model" class="form-control" placeholder="gemini-embedding-001 o text-embedding-3-small" value="${conn.ai_embedding_model || 'gemini-embedding-001'}" ${disabledAttr} />
+          </div>
+          <div>
+            <label class="form-label" for="conn-ai-base-url">Base URL (Solo si usas Compatible OpenAI)</label>
+            <input type="url" id="conn-ai-base-url" class="form-control" placeholder="https://api.groq.com/openai/v1 o https://openrouter.ai/api/v1" value="${conn.ai_base_url || ''}" ${disabledAttr} />
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.65rem;">
+            <div>
+              <label class="form-label" for="conn-ai-temperature">Temperatura (0 - 1.5)</label>
+              <input type="number" id="conn-ai-temperature" class="form-control" min="0" max="1.5" step="0.05" value="${conn.ai_temperature ?? 0.4}" ${disabledAttr} />
+            </div>
+            <div>
+              <label class="form-label" for="conn-ai-max-tokens">Máx. Tokens Respuesta</label>
+              <input type="number" id="conn-ai-max-tokens" class="form-control" min="64" max="4096" step="32" value="${conn.ai_max_tokens ?? 600}" ${disabledAttr} />
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;">
+          <small class="text-muted" style="font-size:0.76rem;">
+            Exclusivo de Modo Dios: las credenciales IA nunca se exponen a agentes ni supervisores.
+          </small>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-test-ai-conn" style="height:38px;padding:0 1rem;border-radius:12px;" ${disabledAttr}>
+            ${svgIcon('sparkles', 15)}
+            <span>Probar Conexión IA</span>
+          </button>
+        </div>
+      </div>
+
       <div style="display:flex;justify-content:flex-end;">
         <button type="button" class="btn btn-primary crm-mobile-btn-full" id="btn-save-all-connections" ${disabledAttr}>
           ${svgIcon('save', 16)}
@@ -7977,6 +8047,18 @@ export function bindTabConnectionsEvents(callbacks: {
       r2_access_key_id: val('conn-r2-access-key') ?? conn.r2_access_key_id ?? '',
       r2_secret_access_key: val('conn-r2-secret-key') ?? conn.r2_secret_access_key ?? '',
       r2_public_url: val('conn-r2-public-url') ?? conn.r2_public_url ?? '',
+
+      ai_enabled: chk('conn-ai-enabled') ?? Boolean(conn.ai_enabled),
+      ai_provider:
+        ((document.getElementById('conn-ai-provider') as HTMLSelectElement | null)?.value as any) ??
+        conn.ai_provider ??
+        'gemini',
+      ai_api_key: val('conn-ai-api-key') ?? conn.ai_api_key ?? '',
+      ai_base_url: val('conn-ai-base-url') ?? conn.ai_base_url ?? '',
+      ai_model: val('conn-ai-model') ?? conn.ai_model ?? 'gemini-2.5-flash',
+      ai_embedding_model: val('conn-ai-embedding-model') ?? conn.ai_embedding_model ?? 'gemini-embedding-001',
+      ai_temperature: Number(val('conn-ai-temperature') ?? conn.ai_temperature ?? 0.4),
+      ai_max_tokens: Number(val('conn-ai-max-tokens') ?? conn.ai_max_tokens ?? 600),
     };
 
     try {
@@ -8019,6 +8101,50 @@ export function bindTabConnectionsEvents(callbacks: {
       );
     } catch (err) {
       showSystemToast('Error probando Cloudflare R2', (err as Error).message, 'danger');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  // Autocompletar modelos sugeridos al cambiar proveedor IA
+  document.getElementById('conn-ai-provider')?.addEventListener('change', (ev) => {
+    const provider = (ev.target as HTMLSelectElement).value;
+    const modelInput = document.getElementById('conn-ai-model') as HTMLInputElement | null;
+    const embInput = document.getElementById('conn-ai-embedding-model') as HTMLInputElement | null;
+    if (provider === 'gemini') {
+      if (modelInput && (!modelInput.value || modelInput.value.startsWith('gpt-'))) modelInput.value = 'gemini-2.5-flash';
+      if (embInput && (!embInput.value || embInput.value.startsWith('text-embedding'))) embInput.value = 'gemini-embedding-001';
+    } else if (provider === 'openai') {
+      if (modelInput && (!modelInput.value || modelInput.value.startsWith('gemini-'))) modelInput.value = 'gpt-4o-mini';
+      if (embInput && (!embInput.value || embInput.value.startsWith('gemini-'))) embInput.value = 'text-embedding-3-small';
+    }
+  });
+
+  // Probar conexión del Motor de IA
+  document.getElementById('btn-test-ai-conn')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btn-test-ai-conn') as HTMLButtonElement | null;
+    if (btn) btn.disabled = true;
+    const val = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.value.trim() || '';
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string; latencyMs?: number }>('/api/connections/ai/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          ai_provider: (document.getElementById('conn-ai-provider') as HTMLSelectElement | null)?.value || 'gemini',
+          ai_api_key: val('conn-ai-api-key'),
+          ai_base_url: val('conn-ai-base-url'),
+          ai_model: val('conn-ai-model'),
+          ai_embedding_model: val('conn-ai-embedding-model'),
+          ai_temperature: Number(val('conn-ai-temperature') || 0.4),
+          ai_max_tokens: Number(val('conn-ai-max-tokens') || 600),
+        }),
+      });
+      showSystemToast(
+        res.ok ? 'Motor IA Conectado' : 'Error de Conexión IA',
+        res.message,
+        res.ok ? 'success' : 'warning'
+      );
+    } catch (err) {
+      showSystemToast('Error probando Motor IA', (err as Error).message, 'danger');
     } finally {
       if (btn) btn.disabled = false;
     }

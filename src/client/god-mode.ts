@@ -452,7 +452,7 @@ export function openAccountPlanOffcanvas(options: {
 
   const renderInner = (st: StorageUsageSummary | null) => {
     const s = options.settings;
-    const logoSrc = s.pwa_logo_url || '/default-icon.svg';
+    const logoSrc = s.pwa_logo_url || s.favicon_url || '/default-icon.svg';
     const pct = st ? st.percentUsed : 0;
     const barColor = getStorageBarColor(pct);
     const quotaGb = st ? st.quotaGb : Number(s.storage_quota_gb ?? 3);

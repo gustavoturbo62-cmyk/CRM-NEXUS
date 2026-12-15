@@ -163,10 +163,21 @@ const state: AppState = {
   deferredPwaPrompt: null,
 };
 
+function isSuperAdminRoleItem(role?: { id?: number; name?: string; slug?: string; is_system?: boolean } | null): boolean {
+  if (!role) return false;
+  return (
+    Number(role.id) === 1 ||
+    role.is_system === true ||
+    String(role.slug || '').toLowerCase() === 'super-admin' ||
+    String(role.name || '').toLowerCase().includes('super admin')
+  );
+}
+
 function isSuperAdminUser(): boolean {
   if (!state.user) return false;
   return (
     Number(state.user.role_id) === 1 ||
+    String(state.user.role?.slug || '').toLowerCase() === 'super-admin' ||
     String(state.user.role?.name || '').toLowerCase().includes('super admin')
   );
 }
@@ -1012,9 +1023,13 @@ function renderMainWorkspace(): void {
 // ============================================================================
 function renderConfigurationModuleHtml(): string {
   const canEdit = hasModulePermission('configuracion', 'can_edit');
+  const isSuperAdmin = isSuperAdminUser();
+  if (state.activeConfigTab === 'connections' && !isSuperAdmin) {
+    state.activeConfigTab = 'global';
+  }
 
   return `
-    <!-- Navegación de las 5 Pestañas Internas (Con Iconos Vectoriales SVG) -->
+    <!-- Navegación de las Pestañas Internas (Con Iconos Vectoriales SVG) -->
     <div class="tabs-bar" role="tablist" aria-label="Pestañas del módulo Configuración">
       <button type="button" role="tab" aria-selected="${state.activeConfigTab === 'global'}"
         class="tab-btn ${state.activeConfigTab === 'global' ? 'active' : ''} js-switch-config-tab" data-tab="global">
@@ -1031,20 +1046,24 @@ function renderConfigurationModuleHtml(): string {
         ${svgIcon('shield', 16)}
         <span>3. Roles y Usuarios</span>
       </button>
-      <button type="button" role="tab" aria-selected="${state.activeConfigTab === 'connections'}"
-        class="tab-btn ${state.activeConfigTab === 'connections' ? 'active' : ''} js-switch-config-tab" data-tab="connections">
-        ${svgIcon('link', 16)}
-        <span>4. Conexiones</span>
-      </button>
+      ${
+        isSuperAdmin
+          ? `<button type="button" role="tab" aria-selected="${state.activeConfigTab === 'connections'}"
+              class="tab-btn ${state.activeConfigTab === 'connections' ? 'active' : ''} js-switch-config-tab" data-tab="connections">
+              ${svgIcon('link', 16)}
+              <span>4. Conexiones</span>
+            </button>`
+          : ''
+      }
       <button type="button" role="tab" aria-selected="${state.activeConfigTab === 'chat-theme'}"
         class="tab-btn ${state.activeConfigTab === 'chat-theme' ? 'active' : ''} js-switch-config-tab" data-tab="chat-theme">
         ${svgIcon('messageSquare', 16)}
-        <span>5. Tema de Chat</span>
+        <span>${isSuperAdmin ? '5.' : '4.'} Tema de Chat</span>
       </button>
       <button type="button" role="tab" aria-selected="${state.activeConfigTab === 'updates'}"
         class="tab-btn ${state.activeConfigTab === 'updates' ? 'active' : ''} js-switch-config-tab" data-tab="updates">
         ${svgIcon('refresh', 16)}
-        <span>6. Actualización</span>
+        <span>${isSuperAdmin ? '6.' : '5.'} Actualización</span>
         ${state.updateStatus?.hasUpdate ? `<span class="badge badge-warning" style="margin-left:0.2rem;padding:0.08rem 0.4rem;font-size:0.65rem;">Nueva</span>` : ''}
       </button>
     </div>
@@ -1062,7 +1081,9 @@ function renderConfigurationModuleHtml(): string {
           ? renderTabChatTheme()
           : state.activeConfigTab === 'updates'
           ? renderTabSystemUpdates()
-          : renderTabConnectionsHtml(state.omnichannel.connections, canEdit)
+          : isSuperAdmin
+          ? renderTabConnectionsHtml(state.omnichannel.connections, canEdit)
+          : renderTabGlobalSettings()
       }
     </div>
   `;
@@ -2339,10 +2360,15 @@ function renderTabRolesAndUsers(): string {
         key: 'actions',
         label: 'Acciones',
         isActions: true,
-        render: (u) => `
+        render: (u) => {
+          const targetRole = state.roles.find((role) => role.id === u.role_id);
+          const targetIsSuper = Number(u.role_id) === 1 || isSuperAdminRoleItem(targetRole);
+          const actorIsSuper = isSuperAdminUser();
+          const allowManage = actorIsSuper || !targetIsSuper;
+          return `
           <div style="display:flex;gap:0.4rem;justify-content:flex-end;">
             ${
-              canEdit
+              canEdit && allowManage
                 ? `<button type="button" class="btn btn-secondary btn-sm js-edit-user" data-user-id="${u.id}">
                     ${svgIcon('edit', 14)}
                     <span>Editar</span>
@@ -2350,14 +2376,20 @@ function renderTabRolesAndUsers(): string {
                 : ''
             }
             ${
-              canDelete && u.id !== state.user?.id
+              canDelete && allowManage && u.id !== state.user?.id
                 ? `<button type="button" class="btn btn-danger btn-sm js-delete-user" data-user-id="${u.id}" data-user-name="${u.full_name}" aria-label="Eliminar usuario ${u.full_name}">
                     ${svgIcon('trash', 14)}
                   </button>`
                 : ''
             }
+            ${
+              !allowManage
+                ? `<span class="badge badge-neutral" style="font-size:0.7rem;">Protegido (Modo Dios)</span>`
+                : ''
+            }
           </div>
-        `,
+        `;
+        },
       },
     ],
     rows: state.users,
@@ -2611,7 +2643,12 @@ function openUserFormModal(existingUser?: UserItem): void {
   let uploadedAvatarUrl = existingUser?.avatar_url || '';
   let selectedUserTags = parseTagsJson(existingUser?.tags_json);
 
-  const rolesOptionsHtml = state.roles
+  const actorIsSuperAdmin = isSuperAdminUser();
+  const selectableRoles = actorIsSuperAdmin
+    ? state.roles
+    : state.roles.filter((r) => !isSuperAdminRoleItem(r));
+
+  const rolesOptionsHtml = selectableRoles
     .map(
       (r) =>
         `<option value="${r.id}" ${existingUser?.role_id === r.id ? 'selected' : ''}>${r.name}</option>`
@@ -3032,6 +3069,14 @@ function bindWorkspaceEvents(): void {
         renderMainWorkspace();
       },
       goToConnectionsTab: () => {
+        if (!isSuperAdminUser()) {
+          showSystemToast(
+            'Acceso Exclusivo Modo Dios',
+            'La pestaña de Conexiones solo puede ser administrada por un Super Administrador.',
+            'warning'
+          );
+          return;
+        }
         state.activeModule = 'configuracion';
         state.activeConfigTab = 'connections';
         renderMainWorkspace();
@@ -3113,6 +3158,14 @@ function bindWorkspaceEvents(): void {
   document.querySelectorAll('.js-switch-config-tab').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const tab = btn.getAttribute('data-tab') as AppState['activeConfigTab'];
+      if (tab === 'connections' && !isSuperAdminUser()) {
+        showSystemToast(
+          'Acceso Exclusivo Modo Dios',
+          'La pestaña de Conexiones es de uso exclusivo del Super Administrador.',
+          'warning'
+        );
+        return;
+      }
       if (tab) {
         state.activeConfigTab = tab;
         renderMainWorkspace();
@@ -3290,8 +3343,8 @@ function bindWorkspaceEvents(): void {
     activeTabInBar.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' });
   }
 
-  // Si estamos en la Pestaña 4: Conexiones
-  if (state.activeConfigTab === 'connections') {
+  // Si estamos en la Pestaña 4: Conexiones (Exclusivo Super Administrador)
+  if (state.activeConfigTab === 'connections' && isSuperAdminUser()) {
     bindTabConnectionsEvents({
       sub: state.omnichannel,
       apiFetch,

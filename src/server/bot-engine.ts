@@ -3,6 +3,11 @@ import { emitRealtimeEvent } from './realtime';
 import { sendWhatsAppQrDirectMessage } from './whatsapp-qr-service';
 import { sendFacebookMessage } from './facebook-service';
 import { sendInstagramMessage } from './instagram-service';
+import {
+  getActiveAiAgentForChannel,
+  getAiAgentById,
+  generateConversationalAiReply,
+} from './ai-agent-service';
 
 export type BotNodeType =
   | 'bot_says'
@@ -23,6 +28,7 @@ export type BotNodeType =
   | 'add_tag'
   | 'move_pipeline'
   | 'custom_field'
+  | 'ai_agent'
   | 'end_connection';
 
 export interface BotButtonOption {
@@ -89,6 +95,10 @@ export interface BotNode {
   deal_amount?: number;
   field_name?: string;
   trigger_survey?: boolean;
+  ai_agent_id?: number | null;
+  ai_instructions?: string;
+  ai_kb_ids?: number[];
+  ai_keep_conversing?: boolean;
 }
 
 export interface BotFlowRecord {
@@ -527,6 +537,62 @@ function formatDelayLabel(amount?: number, unit?: 'minutes' | 'hours' | 'days'):
 }
 
 /**
+ * Invoca al Agente IA Conversacional (con Base de Conocimientos RAG) y despacha la respuesta por el canal real.
+ */
+async function handleDirectAiConversation(
+  conv: any,
+  incomingText: string,
+  specificAgentId?: number,
+  extraInstructions?: string,
+  overrideKbIds?: number[]
+): Promise<{ handled: boolean; handoffTriggered: boolean }> {
+  try {
+    const agent = specificAgentId
+      ? await getAiAgentById(specificAgentId)
+      : await getActiveAiAgentForChannel(conv.channel || 'whatsapp');
+
+    if (!agent) {
+      return { handled: false, handoffTriggered: false };
+    }
+
+    const aiRes = await generateConversationalAiReply({
+      agent,
+      incomingText,
+      conversationId: conv.id,
+      contactName: conv.contact_name,
+      extraInstructions,
+      overrideKbIds,
+    });
+
+    if (!aiRes.handled || !aiRes.replyText) {
+      return { handled: false, handoffTriggered: false };
+    }
+
+    await dispatchBotOutboundMessage(conv, aiRes.replyText);
+
+    if (aiRes.handoffTriggered) {
+      await db.query(
+        `UPDATE omnichannel_conversations SET bot_enabled = false, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [conv.id]
+      );
+      await createSystemChatEvent(
+        conv.id,
+        'bot_handoff',
+        `Agente IA (${agent.name}) derivó la conversación a un asesor humano y pausó las respuestas automáticas.`,
+        { agent_id: agent.id, agent_name: agent.name },
+        agent.name
+      );
+      emitRealtimeEvent('conversation.update', { conversationId: conv.id, bot_enabled: false });
+    }
+
+    return { handled: true, handoffTriggered: aiRes.handoffTriggered };
+  } catch (err: any) {
+    console.error('[BOT-ENGINE] Error en handleDirectAiConversation:', err?.message || err);
+    return { handled: false, handoffTriggered: false };
+  }
+}
+
+/**
  * Punto de entrada principal: se llama cuando llega un mensaje real de un contacto.
  */
 export async function handleIncomingMessageForBot(
@@ -585,6 +651,11 @@ export async function handleIncomingMessageForBot(
     const waitIdx = nodes.findIndex((n) => n.id === sess.current_node_id);
     if (waitIdx >= 0) {
       const waitNode = nodes[waitIdx];
+      if (waitNode.type === 'ai_agent') {
+        vars.last_customer_message = text;
+        await executeBotNodesFromIndex(conv, flowId!, nodes, waitIdx, vars, text);
+        return;
+      }
       if (waitNode.variable) {
         vars[waitNode.variable] = text;
       }
@@ -732,7 +803,11 @@ export async function handleIncomingMessageForBot(
     }
 
     if (!matchedFlow) {
-      console.log(`[BOT-ENGINE] Ningún flujo activo coincidió con "${text}"`);
+      // Modo Conversacional Directo con IA (si existe un Agente IA activo para este canal)
+      const aiHandled = await handleDirectAiConversation(conv, text);
+      if (!aiHandled.handled) {
+        console.log(`[BOT-ENGINE] Ningún flujo ni agente IA activo coincidió con "${text}"`);
+      }
       return;
     }
     console.log(`[BOT-ENGINE] Ejecutando flujo #${matchedFlow.id} ("${matchedFlow.name}")`);
@@ -1178,6 +1253,23 @@ async function executeBotNodesFromIndex(
         JSON.stringify(cf),
         contactId,
       ]);
+    } else if (node.type === 'ai_agent') {
+      const aiRes = await handleDirectAiConversation(
+        conv,
+        text,
+        node.ai_agent_id || undefined,
+        node.ai_instructions,
+        node.ai_kb_ids
+      );
+      if (aiRes.handoffTriggered) {
+        finalState = 'paused_by_agent';
+        break;
+      }
+      if (node.ai_keep_conversing !== false) {
+        finalState = 'waiting_input';
+        currentNodeId = node.id;
+        break;
+      }
     } else if (node.type === 'end_connection') {
       if (node.text) {
         await dispatchBotOutboundMessage(conv, interpolateVars(node.text, vars, conv.contact_name));
@@ -1599,6 +1691,17 @@ export function simulateBotNodes(
         text: `Acción: Campo "${node.field_name || 'campo'}" guardado en ficha del contacto`,
         nodeType: node.type,
       });
+    } else if (node.type === 'ai_agent') {
+      transcript.push({
+        sender: 'bot',
+        text: `[Agente IA Conversacional activo] Responderá usando la Base de Conocimientos${
+          node.ai_instructions ? ` (${node.ai_instructions.slice(0, 90)})` : ''
+        }.`,
+        nodeType: node.type,
+      });
+      if (node.ai_keep_conversing !== false) {
+        break;
+      }
     } else if (node.type === 'end_connection') {
       if (node.text) {
         transcript.push({ sender: 'bot', text: interpolateVars(node.text, vars, 'Cliente Demo'), nodeType: node.type });

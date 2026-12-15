@@ -10,6 +10,17 @@ import {
   simulateBotNodes,
   triggerActiveSurveyForConversation,
 } from './bot-engine';
+import {
+  extractTextFromUploadedFile,
+  ingestKnowledgeDocument,
+  reindexKnowledgeBaseEmbeddings,
+  retrieveRelevantContext,
+} from './knowledge-service';
+import {
+  generateConversationalAiReply,
+  getAiAgentById,
+} from './ai-agent-service';
+import { getAiProviderConfig } from './ai-provider';
 
 export const crmRouter = Router();
 
@@ -814,6 +825,391 @@ crmRouter.post('/api/surveys/:id/respond', requireAuth, async (req: Authenticate
     );
     emitRealtimeEvent('survey.updated', { surveyId: id });
     res.status(201).json({ response: ins.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// ============================================================================
+// 5. BASE DE CONOCIMIENTOS (RAG Híbrido) (/api/knowledge)
+// ============================================================================
+crmRouter.get('/api/knowledge/bases', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const basesRes = await db.query(
+      `SELECT kb.*,
+              (SELECT COUNT(*) FROM ai_knowledge_documents d WHERE d.kb_id = kb.id)::int AS doc_count,
+              (SELECT COUNT(*) FROM ai_knowledge_chunks c WHERE c.kb_id = kb.id)::int AS chunk_count,
+              (SELECT COUNT(*) FROM ai_knowledge_chunks c WHERE c.kb_id = kb.id AND jsonb_array_length(c.embedding_json) > 0)::int AS embedded_count
+       FROM ai_knowledge_bases kb
+       ORDER BY kb.id ASC`
+    );
+    const docsRes = await db.query(
+      `SELECT id, kb_id, title, source_type, source_url, raw_content, metadata_json, status, chunk_count, char_count, created_at, updated_at
+       FROM ai_knowledge_documents
+       ORDER BY updated_at DESC, id DESC`
+    );
+    const aiCfg = await getAiProviderConfig();
+    res.json({
+      bases: basesRes.rows,
+      documents: docsRes.rows,
+      aiStatus: {
+        enabled: aiCfg.ai_enabled,
+        configured: Boolean(aiCfg.ai_api_key),
+        provider: aiCfg.ai_provider,
+        model: aiCfg.ai_model,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+crmRouter.post('/api/knowledge/bases', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { name, description = '', is_active = true } = req.body || {};
+    if (!String(name || '').trim()) {
+      res.status(400).json({ error: 'El nombre de la Base de Conocimientos es obligatorio.' });
+      return;
+    }
+    const ins = await db.query(
+      `INSERT INTO ai_knowledge_bases (name, description, is_active) VALUES ($1, $2, $3) RETURNING *`,
+      [String(name).trim().slice(0, 160), String(description || ''), Boolean(is_active)]
+    );
+    res.status(201).json({ base: ins.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+crmRouter.put('/api/knowledge/bases/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    const { name, description, is_active } = req.body || {};
+    const upd = await db.query(
+      `UPDATE ai_knowledge_bases
+       SET name = COALESCE($1, name),
+           description = COALESCE($2, description),
+           is_active = COALESCE($3, is_active),
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $4 RETURNING *`,
+      [
+        name !== undefined ? String(name).trim().slice(0, 160) : null,
+        description !== undefined ? String(description) : null,
+        typeof is_active === 'boolean' ? is_active : null,
+        id,
+      ]
+    );
+    if (upd.rowCount === 0) {
+      res.status(404).json({ error: 'Base de Conocimientos no encontrada.' });
+      return;
+    }
+    res.json({ base: upd.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+crmRouter.delete('/api/knowledge/bases/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    await db.query('DELETE FROM ai_knowledge_bases WHERE id = $1', [id]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+crmRouter.post('/api/knowledge/bases/:id/reindex', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    const result = await reindexKnowledgeBaseEmbeddings(id);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+crmRouter.post('/api/knowledge/documents', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const {
+      kb_id,
+      title,
+      source_type = 'text',
+      source_url = '',
+      raw_content = '',
+      faq_question = '',
+      faq_answer = '',
+      file_name = '',
+      file_mime = '',
+      file_data_url = '',
+    } = req.body || {};
+
+    const kbId = Number(kb_id);
+    if (!kbId) {
+      res.status(400).json({ error: 'Debes seleccionar una Base de Conocimientos.' });
+      return;
+    }
+
+    let finalTitle = String(title || '').trim();
+    let finalContent = String(raw_content || '').trim();
+    const metadata: Record<string, any> = {};
+
+    if (source_type === 'faq') {
+      const q = String(faq_question || title || '').trim();
+      const a = String(faq_answer || raw_content || '').trim();
+      if (!q || !a) {
+        res.status(400).json({ error: 'En una FAQ debes ingresar tanto la pregunta como la respuesta.' });
+        return;
+      }
+      finalTitle = finalTitle || q.slice(0, 180);
+      finalContent = `Pregunta: ${q}\nRespuesta: ${a}`;
+      metadata.faq_question = q;
+      metadata.faq_answer = a;
+    } else if (source_type === 'file') {
+      if (!file_data_url) {
+        res.status(400).json({ error: 'Debes adjuntar un archivo PDF, TXT, MD o CSV.' });
+        return;
+      }
+      const extracted = await extractTextFromUploadedFile(file_name, file_mime, file_data_url);
+      finalTitle = finalTitle || String(file_name || 'Documento adjunto').trim();
+      finalContent = extracted.text;
+      metadata.filename = file_name;
+      metadata.mime_type = file_mime;
+      if (extracted.pages) metadata.pages = extracted.pages;
+    } else if (source_type === 'url' && source_url && !finalContent) {
+      const resp = await fetch(String(source_url).trim(), {
+        headers: { 'User-Agent': 'NexusCRM-KnowledgeBot/1.0' },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!resp.ok) {
+        res.status(400).json({ error: `No se pudo leer la URL (HTTP ${resp.status}).` });
+        return;
+      }
+      const html = await resp.text();
+      finalContent = html
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 40000);
+      finalTitle = finalTitle || String(source_url).trim();
+    }
+
+    const result = await ingestKnowledgeDocument({
+      kbId,
+      title: finalTitle,
+      sourceType: source_type,
+      sourceUrl: source_url,
+      rawContent: finalContent,
+      metadata,
+    });
+
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+crmRouter.put('/api/knowledge/documents/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    const curRes = await db.query<any>('SELECT * FROM ai_knowledge_documents WHERE id = $1', [id]);
+    if (curRes.rowCount === 0) {
+      res.status(404).json({ error: 'Documento no encontrado.' });
+      return;
+    }
+    const cur = curRes.rows[0];
+    const b = req.body || {};
+    const result = await ingestKnowledgeDocument({
+      id,
+      kbId: b.kb_id ? Number(b.kb_id) : Number(cur.kb_id),
+      title: b.title !== undefined ? String(b.title) : String(cur.title),
+      sourceType: (b.source_type || cur.source_type || 'text') as any,
+      sourceUrl: b.source_url !== undefined ? String(b.source_url) : String(cur.source_url || ''),
+      rawContent: b.raw_content !== undefined ? String(b.raw_content) : String(cur.raw_content),
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+crmRouter.delete('/api/knowledge/documents/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    await db.query('DELETE FROM ai_knowledge_documents WHERE id = $1', [id]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+crmRouter.post('/api/knowledge/search-test', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { query, kb_ids, top_k = 5 } = req.body || {};
+    if (!String(query || '').trim()) {
+      res.status(400).json({ error: 'Ingresa una consulta de prueba.' });
+      return;
+    }
+    const results = await retrieveRelevantContext(
+      String(query),
+      Array.isArray(kb_ids) ? kb_ids.map(Number) : undefined,
+      Number(top_k || 5)
+    );
+    res.json({ results });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// ============================================================================
+// 6. AGENTES IA CONVERSACIONALES (/api/ai-agents)
+// ============================================================================
+crmRouter.get('/api/ai-agents', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const [agentsRes, aiCfg] = await Promise.all([
+      db.query('SELECT * FROM ai_bot_agents ORDER BY id ASC'),
+      getAiProviderConfig(),
+    ]);
+    res.json({
+      agents: agentsRes.rows,
+      aiStatus: {
+        enabled: aiCfg.ai_enabled,
+        configured: Boolean(aiCfg.ai_api_key),
+        provider: aiCfg.ai_provider,
+        model: aiCfg.ai_model,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+crmRouter.post('/api/ai-agents', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const b = req.body || {};
+    if (!String(b.name || '').trim()) {
+      res.status(400).json({ error: 'El nombre del Agente IA es obligatorio.' });
+      return;
+    }
+    const ins = await db.query(
+      `INSERT INTO ai_bot_agents
+         (name, description, is_active, channel, system_prompt, tone, kb_ids_json, history_window, fallback_message, handoff_keywords_json, auto_handoff_enabled, auto_ticket_enabled)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10::jsonb, $11, $12)
+       RETURNING *`,
+      [
+        String(b.name).trim().slice(0, 160),
+        String(b.description || ''),
+        Boolean(b.is_active),
+        String(b.channel || 'all'),
+        String(b.system_prompt || ''),
+        String(b.tone || 'profesional'),
+        JSON.stringify(Array.isArray(b.kb_ids_json) ? b.kb_ids_json.map(Number) : []),
+        Math.max(2, Math.min(24, Number(b.history_window || 12))),
+        String(
+          b.fallback_message ||
+            'Gracias por tu consulta. No encontré esa información exacta en mi base de conocimientos, pero puedo conectarte con un asesor.'
+        ),
+        JSON.stringify(
+          Array.isArray(b.handoff_keywords_json)
+            ? b.handoff_keywords_json
+            : ['asesor', 'humano', 'agente', 'persona', 'reclamo']
+        ),
+        b.auto_handoff_enabled !== undefined ? Boolean(b.auto_handoff_enabled) : true,
+        Boolean(b.auto_ticket_enabled),
+      ]
+    );
+    res.status(201).json({ agent: ins.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+crmRouter.put('/api/ai-agents/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    const b = req.body || {};
+    const upd = await db.query(
+      `UPDATE ai_bot_agents
+       SET name = COALESCE($1, name),
+           description = COALESCE($2, description),
+           is_active = COALESCE($3, is_active),
+           channel = COALESCE($4, channel),
+           system_prompt = COALESCE($5, system_prompt),
+           tone = COALESCE($6, tone),
+           kb_ids_json = COALESCE($7::jsonb, kb_ids_json),
+           history_window = COALESCE($8, history_window),
+           fallback_message = COALESCE($9, fallback_message),
+           handoff_keywords_json = COALESCE($10::jsonb, handoff_keywords_json),
+           auto_handoff_enabled = COALESCE($11, auto_handoff_enabled),
+           auto_ticket_enabled = COALESCE($12, auto_ticket_enabled),
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $13
+       RETURNING *`,
+      [
+        b.name !== undefined ? String(b.name).trim().slice(0, 160) : null,
+        b.description !== undefined ? String(b.description) : null,
+        typeof b.is_active === 'boolean' ? b.is_active : null,
+        b.channel !== undefined ? String(b.channel) : null,
+        b.system_prompt !== undefined ? String(b.system_prompt) : null,
+        b.tone !== undefined ? String(b.tone) : null,
+        Array.isArray(b.kb_ids_json) ? JSON.stringify(b.kb_ids_json.map(Number)) : null,
+        b.history_window !== undefined ? Math.max(2, Math.min(24, Number(b.history_window))) : null,
+        b.fallback_message !== undefined ? String(b.fallback_message) : null,
+        Array.isArray(b.handoff_keywords_json) ? JSON.stringify(b.handoff_keywords_json) : null,
+        typeof b.auto_handoff_enabled === 'boolean' ? b.auto_handoff_enabled : null,
+        typeof b.auto_ticket_enabled === 'boolean' ? b.auto_ticket_enabled : null,
+        id,
+      ]
+    );
+    if (upd.rowCount === 0) {
+      res.status(404).json({ error: 'Agente IA no encontrado.' });
+      return;
+    }
+    res.json({ agent: upd.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+crmRouter.delete('/api/ai-agents/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    await db.query('DELETE FROM ai_bot_agents WHERE id = $1', [id]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+crmRouter.post('/api/ai-agents/:id/simulate', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    const agent = await getAiAgentById(id);
+    if (!agent) {
+      res.status(404).json({ error: 'Agente IA no encontrado.' });
+      return;
+    }
+    const { message, history = [] } = req.body || {};
+    if (!String(message || '').trim()) {
+      res.status(400).json({ error: 'Escribe un mensaje para simular la conversación.' });
+      return;
+    }
+    const cleanHistory = Array.isArray(history)
+      ? history
+          .filter((h: any) => (h?.role === 'user' || h?.role === 'assistant') && typeof h?.content === 'string')
+          .map((h: any) => ({ role: h.role as 'user' | 'assistant', content: String(h.content) }))
+      : [];
+
+    const reply = await generateConversationalAiReply({
+      agent,
+      incomingText: String(message),
+      contactName: 'Cliente Demo',
+      simulatorHistory: cleanHistory,
+    });
+
+    res.json(reply);
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
   }

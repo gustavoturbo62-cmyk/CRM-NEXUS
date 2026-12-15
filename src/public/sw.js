@@ -1,11 +1,10 @@
-const CACHE_NAME = 'nexus-crm-pwa-v3';
+const CACHE_NAME = 'nexus-crm-pwa-v4';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
   '/styles.css',
   '/app.js',
-  '/default-icon.svg',
-  '/manifest.webmanifest'
+  '/default-icon.svg'
 ];
 
 self.addEventListener('install', (event) => {
@@ -36,6 +35,14 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   // API calls: network first, no stale cache for mutations
   if (url.pathname.startsWith('/api/')) {
+    return;
+  }
+
+  // Dynamic PWA manifest & favicon: always fetch fresh from network
+  if (url.pathname === '/manifest.webmanifest' || url.pathname === '/favicon.ico') {
+    event.respondWith(
+      fetch(request, { cache: 'no-store' }).catch(() => caches.match(request))
+    );
     return;
   }
 

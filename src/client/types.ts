@@ -175,6 +175,15 @@ export interface ChannelConnections {
   r2_secret_access_key?: string;
   r2_bucket_name?: string;
   r2_public_url?: string;
+
+  ai_enabled?: boolean;
+  ai_provider?: 'gemini' | 'openai' | 'openai_compatible';
+  ai_api_key?: string;
+  ai_base_url?: string;
+  ai_model?: string;
+  ai_embedding_model?: string;
+  ai_temperature?: number;
+  ai_max_tokens?: number;
 }
 
 export interface OmnichannelConversation {
@@ -328,6 +337,7 @@ export type BotNodeType =
   | 'add_tag'
   | 'move_pipeline'
   | 'custom_field'
+  | 'ai_agent'
   | 'end_connection';
 
 export interface BotButtonOption {
@@ -394,6 +404,55 @@ export interface BotNodeItem {
   deal_amount?: number;
   field_name?: string;
   trigger_survey?: boolean;
+  ai_agent_id?: number | null;
+  ai_instructions?: string;
+  ai_kb_ids?: number[];
+  ai_keep_conversing?: boolean;
+}
+
+export interface AiKnowledgeBaseItem {
+  id: number;
+  name: string;
+  description: string;
+  is_active: boolean;
+  doc_count?: number;
+  chunk_count?: number;
+  embedded_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface AiKnowledgeDocumentItem {
+  id: number;
+  kb_id: number;
+  title: string;
+  source_type: 'text' | 'faq' | 'file' | 'url';
+  source_url: string;
+  raw_content: string;
+  metadata_json?: Record<string, any> | string;
+  status: 'ready' | 'processing' | 'error';
+  chunk_count: number;
+  char_count: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface AiBotAgentItem {
+  id: number;
+  name: string;
+  description: string;
+  is_active: boolean;
+  channel: 'all' | 'whatsapp' | 'facebook' | 'instagram' | 'tiktok';
+  system_prompt: string;
+  tone: 'profesional' | 'amigable' | 'comercial' | 'soporte';
+  kb_ids_json: number[] | string;
+  history_window: number;
+  fallback_message: string;
+  handoff_keywords_json: string[] | string;
+  auto_handoff_enabled: boolean;
+  auto_ticket_enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface BotFlowItem {

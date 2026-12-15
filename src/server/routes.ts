@@ -24,6 +24,7 @@ import {
   syncInstagramConversations,
   sendInstagramMessage,
 } from './instagram-service';
+import { testAiProviderConnection } from './ai-provider';
 import {
   uploadMediaDataUrl,
   getR2Object,
@@ -504,7 +505,8 @@ router.put('/api/settings', requireAuth, async (req: AuthenticatedRequest, res: 
 // ============================================================================
 // PESTAÑA 4 DE CONFIGURACIÓN: CONEXIONES OMNICANAL (WhatsApp QR/API, FB, IG, TikTok)
 // ============================================================================
-router.get('/api/connections', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+router.get('/api/connections', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
   try {
     const connRes = await db.query('SELECT * FROM channel_connections WHERE id = 1');
     const row = connRes.rows[0] || {};
@@ -533,6 +535,7 @@ router.get('/api/connections', requireAuth, async (_req: AuthenticatedRequest, r
 });
 
 router.put('/api/connections', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
   try {
     const b = req.body;
 
@@ -602,6 +605,14 @@ router.put('/api/connections', requireAuth, async (req: AuthenticatedRequest, re
         r2_secret_access_key = COALESCE($35, r2_secret_access_key),
         r2_bucket_name = COALESCE($36, r2_bucket_name),
         r2_public_url = COALESCE($37, r2_public_url),
+        ai_enabled = COALESCE($38, ai_enabled),
+        ai_provider = COALESCE($39, ai_provider),
+        ai_api_key = COALESCE($40, ai_api_key),
+        ai_base_url = COALESCE($41, ai_base_url),
+        ai_model = COALESCE($42, ai_model),
+        ai_embedding_model = COALESCE($43, ai_embedding_model),
+        ai_temperature = COALESCE($44, ai_temperature),
+        ai_max_tokens = COALESCE($45, ai_max_tokens),
         updated_at = CURRENT_TIMESTAMP
       WHERE id = 1
       RETURNING *`,
@@ -643,6 +654,14 @@ router.put('/api/connections', requireAuth, async (req: AuthenticatedRequest, re
         b.r2_secret_access_key ?? null,
         b.r2_bucket_name ?? null,
         b.r2_public_url ?? null,
+        typeof b.ai_enabled === 'boolean' ? b.ai_enabled : null,
+        b.ai_provider ?? null,
+        b.ai_api_key ?? null,
+        b.ai_base_url ?? null,
+        b.ai_model ?? null,
+        b.ai_embedding_model ?? null,
+        b.ai_temperature !== undefined ? Number(b.ai_temperature) : null,
+        b.ai_max_tokens !== undefined ? Number(b.ai_max_tokens) : null,
       ]
     );
     res.json({ connections: updated.rows[0] });
@@ -651,10 +670,31 @@ router.put('/api/connections', requireAuth, async (req: AuthenticatedRequest, re
   }
 });
 
+// Probar conexión del Motor de Inteligencia Artificial (Exclusivo Modo Dios)
+router.post('/api/connections/ai/test', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
+  try {
+    const b = req.body || {};
+    const result = await testAiProviderConnection({
+      ai_provider: b.ai_provider,
+      ai_api_key: b.ai_api_key,
+      ai_base_url: b.ai_base_url,
+      ai_model: b.ai_model,
+      ai_embedding_model: b.ai_embedding_model,
+      ai_temperature: b.ai_temperature !== undefined ? Number(b.ai_temperature) : undefined,
+      ai_max_tokens: b.ai_max_tokens !== undefined ? Number(b.ai_max_tokens) : undefined,
+    });
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err: any) {
+    res.status(500).json({ ok: false, message: err?.message || 'Error probando conexión IA' });
+  }
+});
+
 // ============================================================================
 // ALMACENAMIENTO CLOUDFLARE R2 (S3-COMPATIBLE) — TEST Y STREAMING PRIVADO
 // ============================================================================
 router.post('/api/storage/r2/test', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
   try {
     const b = req.body || {};
     const result = await testR2Connection({
@@ -706,6 +746,7 @@ router.get('/api/media/r2/*', async (req: Request, res: Response) => {
 // INTEGRACIÓN OCTUVIA API (https://api.octuvia.com/v1)
 // ============================================================================
 router.get('/api/octuvia/accounts', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
   try {
     const connRes = await db.query('SELECT octuvia_api_key, wa_access_token FROM channel_connections WHERE id = 1');
     const row = connRes.rows[0] || {};
@@ -724,6 +765,7 @@ router.get('/api/octuvia/accounts', requireAuth, async (req: AuthenticatedReques
 });
 
 router.post('/api/octuvia/connect-links', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
   try {
     const connRes = await db.query('SELECT octuvia_api_key, wa_access_token FROM channel_connections WHERE id = 1');
     const row = connRes.rows[0] || {};
@@ -1250,6 +1292,7 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
 
 // Verificar y Reconectar Fan Page de Facebook Messenger (Meta Graph API)
 router.post('/api/connections/facebook/verify', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
   try {
     const { token, page_id, page_name } = req.body;
     const cleanToken = String(token || '').trim();
@@ -1257,14 +1300,14 @@ router.post('/api/connections/facebook/verify', requireAuth, async (req: Authent
 
     if (!cleanToken) {
       res.status(400).json({ error: 'Ingrese el Token de Acceso de Meta o Facebook.' });
-    
+      return;
     }
 
     const resolved = await resolveFacebookPageToken(cleanToken, cleanPageId);
     if (!resolved.ok) {
       await db.query('UPDATE channel_connections SET fb_connected = false WHERE id = 1');
       res.status(400).json({ error: resolved.error || 'Token de Meta o Facebook inválido.' });
-    
+      return;
     }
 
     const updated = await db.query(
@@ -1295,7 +1338,8 @@ router.post('/api/connections/facebook/verify', requireAuth, async (req: Authent
 });
 
 // Desconectar Facebook
-router.post('/api/connections/facebook/disconnect', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+router.post('/api/connections/facebook/disconnect', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
   try {
     const updated = await db.query(
       `UPDATE channel_connections SET fb_connected = false WHERE id = 1 RETURNING *`
@@ -1308,6 +1352,7 @@ router.post('/api/connections/facebook/disconnect', requireAuth, async (_req: Au
 
 // Verificar / Conectar Instagram Direct
 router.post('/api/connections/instagram/verify', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
   try {
     const { username, account_id, token } = req.body;
     const cleanToken = String(token || '').trim();
@@ -1318,7 +1363,7 @@ router.post('/api/connections/instagram/verify', requireAuth, async (req: Authen
       res.status(400).json({
         error: 'Token de Instagram inválido o sin configurar. Ingrese un token real de Instagram Graph API.',
       });
-    
+      return;
     }
 
     const updated = await db.query(
@@ -1339,7 +1384,8 @@ router.post('/api/connections/instagram/verify', requireAuth, async (req: Authen
 });
 
 // Desconectar Instagram
-router.post('/api/connections/instagram/disconnect', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+router.post('/api/connections/instagram/disconnect', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
   try {
     const updated = await db.query(
       `UPDATE channel_connections SET ig_connected = false WHERE id = 1 RETURNING *`
@@ -1352,6 +1398,7 @@ router.post('/api/connections/instagram/disconnect', requireAuth, async (_req: A
 
 // Verificar / Conectar TikTok Business
 router.post('/api/connections/tiktok/verify', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
   try {
     const { handle, client_key, token } = req.body;
     const cleanToken = String(token || '').trim();
@@ -1361,7 +1408,7 @@ router.post('/api/connections/tiktok/verify', requireAuth, async (req: Authentic
       res.status(400).json({
         error: 'Token de TikTok Business inválido o sin configurar. Ingrese un Access Token comercial real de TikTok Developers.',
       });
-    
+      return;
     }
 
     const updated = await db.query(
@@ -1382,7 +1429,8 @@ router.post('/api/connections/tiktok/verify', requireAuth, async (req: Authentic
 });
 
 // Desconectar TikTok
-router.post('/api/connections/tiktok/disconnect', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+router.post('/api/connections/tiktok/disconnect', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
   try {
     const updated = await db.query(
       `UPDATE channel_connections SET tt_connected = false WHERE id = 1 RETURNING *`
@@ -1395,6 +1443,7 @@ router.post('/api/connections/tiktok/disconnect', requireAuth, async (_req: Auth
 
 // Acciones del Servidor QR Interno de WhatsApp Web (Motor Real Baileys Multi-Device)
 router.post('/api/connections/whatsapp-qr/action', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  if (!(await requireGodMode(req, res))) return;
   try {
     const { action, phone } = req.body;
 
@@ -1773,6 +1822,36 @@ router.get('/api/inbox', requireAuth, async (req: AuthenticatedRequest, res: Res
 
     const row = connRes.rows[0] || {};
     const runtime = getWhatsAppQrRuntimeState();
+    const requesterIsSuperAdmin = req.user ? await isSuperAdminUser(req.user.userId) : false;
+
+    const connectionsPayload = requesterIsSuperAdmin
+      ? {
+          ...row,
+          wa_qr_status: runtime.status,
+          wa_qr_session_code: runtime.qrDataUrl || '',
+          wa_qr_phone: runtime.phone || row.wa_qr_phone,
+          wa_qr_device: runtime.device || row.wa_qr_device,
+        }
+      : {
+          wa_active_mode: row.wa_active_mode || 'qr',
+          wa_qr_status: runtime.status,
+          wa_qr_phone: runtime.phone || row.wa_qr_phone || '',
+          wa_qr_device: runtime.device || row.wa_qr_device || '',
+          wa_qr_session_code: '',
+          wa_api_status: row.wa_api_status || 'disconnected',
+          wa_mass_messaging_enabled: Boolean(row.wa_mass_messaging_enabled),
+          wa_chatbot_enabled: Boolean(row.wa_chatbot_enabled),
+          fb_connected: Boolean(row.fb_connected),
+          fb_page_name: row.fb_page_name || '',
+          ig_connected: Boolean(row.ig_connected),
+          ig_username: row.ig_username || '',
+          tt_connected: Boolean(row.tt_connected),
+          tt_account_handle: row.tt_account_handle || '',
+          octuvia_platform: row.octuvia_platform || 'whatsapp',
+          ai_enabled: Boolean(row.ai_enabled),
+          ai_provider: row.ai_provider || 'gemini',
+          ai_model: row.ai_model || '',
+        };
 
     res.json({
       conversations: convRes.rows.map((c) => ({
@@ -1784,13 +1863,7 @@ router.get('/api/inbox', requireAuth, async (req: AuthenticatedRequest, res: Res
             : JSON.stringify(Array.isArray(c.tags_json) ? c.tags_json : []),
       })),
       messages: msgRes.rows,
-      connections: {
-        ...row,
-        wa_qr_status: runtime.status,
-        wa_qr_session_code: runtime.qrDataUrl || '',
-        wa_qr_phone: runtime.phone || row.wa_qr_phone,
-        wa_qr_device: runtime.device || row.wa_qr_device,
-      },
+      connections: connectionsPayload,
       quickReplies: qrRes.rows,
       tags: tagsRes.rows,
       notes: notesRes.rows,
@@ -3403,13 +3476,21 @@ router.post('/api/users', requireAuth, async (req: AuthenticatedRequest, res: Re
 
     if (!full_name || !email || !role_id) {
       res.status(400).json({ error: 'Nombre completo, correo y rol son obligatorios.' });
-    
+      return;
+    }
+
+    const targetIsSuperAdminRole = await isSuperAdminRole(Number(role_id));
+    if (targetIsSuperAdminRole && !(await isSuperAdminUser(req.user!.userId))) {
+      res.status(403).json({
+        error: 'Solo un Super Administrador (Modo Dios) puede crear usuarios con rol Super Administrador.',
+      });
+      return;
     }
 
     const exists = await db.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [String(email).trim()]);
     if (exists.rowCount > 0) {
       res.status(400).json({ error: 'Ya existe un usuario registrado con ese correo electrónico.' });
-    
+      return;
     }
 
     const rawPassword = password && String(password).trim() ? String(password).trim() : 'Nexus2026!';
@@ -3471,6 +3552,26 @@ router.put('/api/users/:id', requireAuth, async (req: AuthenticatedRequest, res:
       tags_json,
     } = req.body;
 
+    const actorIsSuperAdmin = await isSuperAdminUser(req.user!.userId);
+    const existingTargetRes = await db.query<{ role_id: number }>('SELECT role_id FROM users WHERE id = $1', [userId]);
+    if (existingTargetRes.rowCount === 0) {
+      res.status(404).json({ error: 'Usuario no encontrado.' });
+      return;
+    }
+    const targetCurrentlySuperAdmin = await isSuperAdminRole(Number(existingTargetRes.rows[0].role_id));
+    if (targetCurrentlySuperAdmin && !actorIsSuperAdmin) {
+      res.status(403).json({
+        error: 'Solo un Super Administrador (Modo Dios) puede modificar una cuenta Super Administrador.',
+      });
+      return;
+    }
+    if (role_id && (await isSuperAdminRole(Number(role_id))) && !actorIsSuperAdmin) {
+      res.status(403).json({
+        error: 'Solo un Super Administrador (Modo Dios) puede asignar el rol Super Administrador.',
+      });
+      return;
+    }
+
     if (password && String(password).trim().length > 0) {
       const hash = await bcrypt.hash(String(password).trim(), 10);
       await db.query('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, userId]);
@@ -3516,7 +3617,17 @@ router.delete('/api/users/:id', requireAuth, async (req: AuthenticatedRequest, r
     const userId = Number(req.params.id);
     if (userId === req.user!.userId) {
       res.status(400).json({ error: 'No puede eliminar su propio usuario en sesión activa.' });
-    
+      return;
+    }
+
+    const targetRes = await db.query<{ role_id: number }>('SELECT role_id FROM users WHERE id = $1', [userId]);
+    if (targetRes.rowCount > 0 && (await isSuperAdminRole(Number(targetRes.rows[0].role_id)))) {
+      if (!(await isSuperAdminUser(req.user!.userId))) {
+        res.status(403).json({
+          error: 'Solo un Super Administrador (Modo Dios) puede eliminar una cuenta Super Administrador.',
+        });
+        return;
+      }
     }
 
     await db.query('DELETE FROM users WHERE id = $1', [userId]);
@@ -3541,9 +3652,24 @@ router.get('/api/storage/summary', requireAuth, async (_req: AuthenticatedReques
 // ============================================================================
 // MÓDULO MODO DIOS (Super Administrador: Diagnóstico, Planes, Cuotas, Limpieza, Backups, Impersonar)
 // ============================================================================
+async function isSuperAdminRole(roleId: number): Promise<boolean> {
+  if (Number(roleId) === 1) return true;
+  const res = await db.query<{ id: number; name: string; slug: string; is_system: boolean }>(
+    'SELECT id, name, slug, is_system FROM roles WHERE id = $1',
+    [roleId]
+  );
+  if (res.rowCount === 0) return false;
+  const row = res.rows[0];
+  return (
+    row.is_system === true ||
+    String(row.slug || '').toLowerCase() === 'super-admin' ||
+    String(row.name || '').toLowerCase().includes('super admin')
+  );
+}
+
 async function isSuperAdminUser(userId: number): Promise<boolean> {
   const res = await db.query(
-    `SELECT u.role_id, r.name as role_name, r.is_system
+    `SELECT u.role_id, r.name as role_name, r.slug as role_slug, r.is_system
      FROM users u
      JOIN roles r ON r.id = u.role_id
      WHERE u.id = $1`,
@@ -3553,6 +3679,8 @@ async function isSuperAdminUser(userId: number): Promise<boolean> {
   const row = res.rows[0];
   return (
     Number(row.role_id) === 1 ||
+    row.is_system === true ||
+    String(row.role_slug || '').toLowerCase() === 'super-admin' ||
     String(row.role_name || '').toLowerCase().includes('super admin')
   );
 }
