@@ -89,11 +89,11 @@ function renderLogin() {
         <form id="login-form" style="display:flex;flex-direction:column;gap:0.9rem;">
           <div>
             <label class="form-label" for="login-email">Correo de Administrador</label>
-            <input type="email" id="login-email" class="form-control" value="admin@midominio.com" required />
+            <input type="email" id="login-email" class="form-control" placeholder="admin@tuempresa.com" required />
           </div>
           <div>
             <label class="form-label" for="login-password">Contraseña</label>
-            <input type="password" id="login-password" class="form-control" value="Admin123!" required />
+            <input type="password" id="login-password" class="form-control" placeholder="••••••••••••" required />
           </div>
           <button type="submit" class="btn btn-primary" style="width:100%;padding:0.72rem;margin-top:0.25rem;">
             Entrar al Panel Maestro

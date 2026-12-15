@@ -350,7 +350,7 @@ function renderLoginScreen(): void {
 
   const s = state.settings;
   const isDark = getCurrentResolvedScheme() === 'dark';
-  const logoSrc = s.pwa_logo_url || '/default-icon.svg';
+  const logoSrc = s.pwa_logo_url || s.favicon_url || '/default-icon.svg';
 
   app.innerHTML = `
     <div class="auth-screen">
@@ -421,11 +421,10 @@ function renderLoginScreen(): void {
                 id="email"
                 name="email"
                 class="form-control"
-                placeholder="admin@nexuscrm.pe"
+                placeholder="correo@tuempresa.com"
                 autocomplete="username"
                 spellcheck="false"
                 enterkeyhint="next"
-                value="admin@nexuscrm.pe"
                 required
               />
             </div>
@@ -446,7 +445,6 @@ function renderLoginScreen(): void {
                   placeholder="••••••••••••"
                   autocomplete="current-password"
                   enterkeyhint="done"
-                  value="Admin123!"
                   required
                 />
                 <button
@@ -465,28 +463,29 @@ function renderLoginScreen(): void {
               <span>Iniciar Sesión en ${s.commercial_name}</span>
             </button>
           </form>
-
-          <div class="demo-accounts-box">
-            <span style="font-size:0.75rem;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.05em;">
-              Cuentas de Acceso Rápido (Clave: Admin123!)
-            </span>
-            <button type="button" class="demo-account-chip js-fill-demo" data-email="admin@nexuscrm.pe">
-              <span><strong>César Administrador</strong> (admin@nexuscrm.pe)</span>
-              <span class="badge">Super Admin</span>
-            </button>
-            <button type="button" class="demo-account-chip js-fill-demo" data-email="valeria@nexuscrm.pe">
-              <span><strong>Valeria Mendoza</strong> (valeria@nexuscrm.pe)</span>
-              <span class="badge">Supervisor</span>
-            </button>
-            <button type="button" class="demo-account-chip js-fill-demo" data-email="lucia@nexuscrm.pe">
-              <span><strong>Lucía Paredes</strong> (lucia@nexuscrm.pe)</span>
-              <span class="badge">Solo Lectura</span>
-            </button>
-          </div>
+          ${
+            isAndroidApkRuntime() && !isCapacitorLocalShell()
+              ? `
+            <div style="margin-top:1rem;padding-top:0.85rem;border-top:1px solid var(--widget-border);display:flex;align-items:center;justify-content:space-between;gap:0.5rem;">
+              <span style="font-size:0.76rem;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                Servidor: <strong>${window.location.host}</strong>
+              </span>
+              <button type="button" class="btn btn-secondary" id="btn-apk-switch-server" style="padding:0.35rem 0.7rem;font-size:0.76rem;white-space:nowrap;">
+                ${svgIcon('externalLink', 14)}
+                <span>Cambiar servidor</span>
+              </button>
+            </div>
+          `
+              : ''
+          }
         </div>
       </section>
     </div>
   `;
+
+  document.getElementById('btn-apk-switch-server')?.addEventListener('click', () => {
+    window.location.href = 'https://localhost/?select_server=1';
+  });
 
   document.getElementById('login-theme-toggle')?.addEventListener('click', () => {
     toggleColorScheme();
@@ -695,7 +694,7 @@ function renderMainWorkspace(): void {
   const s = state.settings;
   const u = state.user;
   const isDark = getCurrentResolvedScheme() === 'dark';
-  const logoSrc = s.pwa_logo_url || '/default-icon.svg';
+  const logoSrc = s.pwa_logo_url || s.favicon_url || '/default-icon.svg';
 
   const totalUnread = state.omnichannel.conversations.reduce(
     (acc, c) => acc + Number(c.unread_count || 0),
@@ -1705,11 +1704,11 @@ function renderTabPersonalization(): string {
 
           <div class="m3-pwa-upload-card">
             <div class="m3-pwa-preview-tile is-logo">
-              <img id="preview-pwa-logo-img" src="${s.pwa_logo_url || '/default-icon.svg'}" alt="Logo PWA" />
+              <img id="preview-pwa-logo-img" src="${s.pwa_logo_url || s.favicon_url || '/default-icon.svg'}" alt="Logo PWA" />
             </div>
             <div class="m3-pwa-upload-info">
               <strong>Logo de Aplicación PWA</strong>
-              <span>192px / 512px · App y Sidebar</span>
+              <span>Sincronizado con el Favicon · 192px / 512px</span>
             </div>
             <label for="upload-pwa-logo-input" class="m3-pwa-upload-btn ${disabledAttr ? 'disabled' : ''}">
               ${svgIcon('uploadCloud', 15)}
@@ -3382,11 +3381,15 @@ function bindWorkspaceEvents(): void {
   favInput?.addEventListener('change', async () => {
     const file = favInput.files?.[0];
     if (!file) return;
-    s.favicon_url = await readFileAsDataUrl(file);
+    const dataUrl = await readFileAsDataUrl(file);
+    s.favicon_url = dataUrl;
+    s.pwa_logo_url = dataUrl;
     applyGlobalSystemRules(s);
     const preview = document.getElementById('preview-favicon-img') as HTMLImageElement | null;
     if (preview) preview.src = s.favicon_url;
-    showSystemToast('Favicon cargado', 'Vista previa del Favicon aplicada al navegador.', 'info');
+    const pwaPreview = document.getElementById('preview-pwa-logo-img') as HTMLImageElement | null;
+    if (pwaPreview) pwaPreview.src = s.pwa_logo_url;
+    showSystemToast('Favicon y PWA sincronizados', 'El Favicon y el Logo PWA se actualizaron juntos. Guarda los cambios para aplicar al manifiesto.', 'info');
   });
 
   const pwaLogoInput = document.getElementById('upload-pwa-logo-input') as HTMLInputElement | null;
@@ -3606,12 +3609,445 @@ function setupGlobalEscLockShortcut(): void {
   });
 }
 
+function setupMobileGesturesAndAndroidBack(): void {
+  if ((window as any).__nexusMobileGesturesBound) return;
+  (window as any).__nexusMobileGesturesBound = true;
+
+  // Manejador jerárquico para el gesto nativo "Atrás" de Android (borde izquierdo/derecho o botón físico)
+  (window as any).__nexusHandleAndroidBack = (): 'handled' | 'exit' => {
+    // 1. Cerrar visor de multimedia o editor de fotos si están abiertos
+    const mediaViewer = document.getElementById('chat-media-viewer-modal');
+    if (mediaViewer) {
+      mediaViewer.remove();
+      return 'handled';
+    }
+    const photoEditor = document.getElementById('wa-photo-editor-modal');
+    if (photoEditor) {
+      photoEditor.remove();
+      return 'handled';
+    }
+
+    // 2. Cerrar cualquier <dialog> abierto (confirmación, formularios, etc.)
+    const openDialog = document.querySelector('dialog[open]') as HTMLDialogElement | null;
+    if (openDialog) {
+      openDialog.close();
+      return 'handled';
+    }
+
+    // 3. Cerrar bottom sheet móvil o menú desplegable abierto
+    const openSheet = document.getElementById('inbox-mobile-sheet-overlay');
+    if (openSheet?.classList.contains('show')) {
+      openSheet.classList.remove('show');
+      return 'handled';
+    }
+    const openMenu = document.getElementById('inbox-pc-dropdown-menu');
+    if (openMenu?.classList.contains('show')) {
+      openMenu.classList.remove('show');
+      return 'handled';
+    }
+
+    // 4. Cerrar drawer lateral móvil si está abierto
+    if (state.mobileSidebarOpen) {
+      state.mobileSidebarOpen = false;
+      renderMainWorkspace();
+      return 'handled';
+    }
+
+    // 5. Si estamos dentro de un chat abierto en móvil, regresar a la lista de conversaciones
+    if (state.activeModule === 'mensajes' && state.omnichannel.selectedConversationId !== null) {
+      state.omnichannel.selectedConversationId = null;
+      renderMainWorkspace();
+      return 'handled';
+    }
+
+    // 6. Si estamos en otro módulo distinto a Mensajes, regresar a la bandeja principal
+    if (state.user && state.activeModule !== 'mensajes' && hasModulePermission('mensajes', 'can_view')) {
+      state.activeModule = 'mensajes';
+      renderMainWorkspace();
+      return 'handled';
+    }
+
+    return 'exit';
+  };
+
+  // Gestos táctiles nativos (pasivos para no bloquear jamás el scroll vertical)
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let touchStartTime = 0;
+  let touchIgnored = false;
+
+  document.addEventListener(
+    'touchstart',
+    (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        touchIgnored = true;
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      // Ignorar gestos iniciados sobre inputs editables, sliders o carruseles con scroll horizontal
+      if (
+        target?.closest('input, textarea, select, [contenteditable="true"], .tabs-bar, .horizontal-scroll')
+      ) {
+        touchIgnored = true;
+        return;
+      }
+      touchIgnored = false;
+      touchStartX = e.touches[0].clientX;
+      touchStartY = e.touches[0].clientY;
+      touchStartTime = Date.now();
+    },
+    { passive: true }
+  );
+
+  document.addEventListener(
+    'touchend',
+    (e: TouchEvent) => {
+      if (touchIgnored || e.changedTouches.length !== 1) return;
+      if (window.innerWidth > 900) return;
+
+      const dt = Date.now() - touchStartTime;
+      if (dt > 550) return;
+
+      const dx = e.changedTouches[0].clientX - touchStartX;
+      const dy = e.changedTouches[0].clientY - touchStartY;
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
+
+      // Gesto 1: Deslizar hacia abajo para cerrar bottom sheet móvil
+      const openSheet = document.getElementById('inbox-mobile-sheet-overlay');
+      if (openSheet?.classList.contains('show') && dy > 65 && absY > absX * 1.4) {
+        openSheet.classList.remove('show');
+        return;
+      }
+
+      // Gesto 2: Deslizar hacia la izquierda para cerrar el sidebar móvil abierto
+      if (state.mobileSidebarOpen && dx < -60 && absX > absY * 1.5) {
+        state.mobileSidebarOpen = false;
+        renderMainWorkspace();
+        return;
+      }
+
+      // Gesto 3: Dentro de un chat abierto en móvil, deslizar hacia la derecha para volver a la lista
+      if (
+        state.activeModule === 'mensajes' &&
+        state.omnichannel.selectedConversationId !== null &&
+        touchStartX <= 110 &&
+        dx > 72 &&
+        absX > absY * 1.6
+      ) {
+        state.omnichannel.selectedConversationId = null;
+        renderMainWorkspace();
+        return;
+      }
+
+      // Gesto 4: Desde el borde izquierdo (cuando no hay chat abierto), deslizar derecha para abrir sidebar
+      if (
+        state.user &&
+        !state.mobileSidebarOpen &&
+        state.omnichannel.selectedConversationId === null &&
+        touchStartX <= 36 &&
+        dx > 64 &&
+        absX > absY * 1.6
+      ) {
+        state.mobileSidebarOpen = true;
+        renderMainWorkspace();
+      }
+    },
+    { passive: true }
+  );
+}
+
+// ============================================================================
+// SELECTOR DE SERVIDOR NATIVO PARA APK ANDROID (CAPACITOR MULTI-INSTANCIA)
+// ============================================================================
+const APK_SERVER_STORAGE_KEY = 'nexus_crm_server_url';
+const APK_RECENT_SERVERS_KEY = 'nexus_crm_recent_servers';
+
+function isAndroidApkRuntime(): boolean {
+  try {
+    return Boolean(
+      (window as any).Capacitor?.isNativePlatform?.() ||
+        navigator.userAgent.includes('NexusCRM-Android-APK')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isCapacitorLocalShell(): boolean {
+  try {
+    return Boolean(
+      (window as any).Capacitor?.isNativePlatform?.() &&
+        window.location.hostname === 'localhost' &&
+        !window.location.port
+    );
+  } catch {
+    return false;
+  }
+}
+
+function normalizeServerUrl(raw: string): string {
+  const trimmed = (raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  // Default to http for local IPs / localhost, https for domains
+  if (/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(trimmed)) {
+    return `http://${trimmed}`;
+  }
+  return `https://${trimmed}`;
+}
+
+function getRecentApkServers(): string[] {
+  try {
+    const raw = localStorage.getItem(APK_RECENT_SERVERS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((u): u is string => typeof u === 'string' && u.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveApkServerUrl(url: string): void {
+  try {
+    localStorage.setItem(APK_SERVER_STORAGE_KEY, url);
+    const recent = [url, ...getRecentApkServers().filter((u) => u !== url)].slice(0, 5);
+    localStorage.setItem(APK_RECENT_SERVERS_KEY, JSON.stringify(recent));
+  } catch {}
+}
+
+function escapeApkHtml(str: string): string {
+  return (str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderNativeServerSelector(initialUrl: string, autoConnect: boolean): void {
+  const app = document.getElementById('app');
+  if (!app) return;
+
+  applyGlobalSystemRules(state.settings);
+  const recentServers = getRecentApkServers();
+  const isDark = getCurrentResolvedScheme() === 'dark';
+
+  app.innerHTML = `
+    <div style="min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:1.25rem;background:var(--page-bg);">
+      <div class="crm-widget" style="width:100%;max-width:440px;padding:1.65rem;border-radius:1.25rem;box-shadow:0 18px 42px rgba(0,0,0,0.16);">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;margin-bottom:1.25rem;">
+          <div style="display:flex;align-items:center;gap:0.75rem;">
+            <img src="/default-icon.svg" alt="Logo" style="width:46px;height:46px;border-radius:12px;object-fit:cover;" />
+            <div>
+              <h1 style="font-size:1.2rem;margin:0;line-height:1.2;">NexusCRM Cloud</h1>
+              <p style="font-size:0.78rem;color:var(--text-muted);margin:0.15rem 0 0;">Aplicación Android Multi-Instancia</p>
+            </div>
+          </div>
+          <button type="button" class="theme-Mode-switcher-btn" id="apk-theme-toggle" style="padding:0.4rem 0.65rem;">
+            ${isDark ? svgIcon('sun', 15) : svgIcon('moon', 15)}
+          </button>
+        </div>
+
+        <div id="apk-autoconnect-banner" style="display:${autoConnect ? 'flex' : 'none'};align-items:center;justify-content:space-between;gap:0.75rem;padding:0.75rem 0.9rem;border-radius:0.85rem;background:color-mix(in srgb, var(--widget-accent) 12%, transparent);border:1px solid color-mix(in srgb, var(--widget-accent) 30%, transparent);margin-bottom:1rem;">
+          <div style="min-width:0;">
+            <strong style="font-size:0.82rem;display:block;">Conectando con tu servidor...</strong>
+            <span id="apk-autoconnect-url" style="font-size:0.75rem;color:var(--text-muted);display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeApkHtml(initialUrl)}</span>
+          </div>
+          <button type="button" class="btn btn-secondary" id="btn-apk-cancel-auto" style="padding:0.35rem 0.65rem;font-size:0.75rem;white-space:nowrap;">Cancelar</button>
+        </div>
+
+        <form id="apk-server-form" style="display:flex;flex-direction:column;gap:0.95rem;">
+          <div class="form-group">
+            <label class="form-label" for="apk-server-url-input">URL del Servidor CRM</label>
+            <input
+              type="url"
+              id="apk-server-url-input"
+              class="form-control"
+              placeholder="https://cliente1.tudominio.com"
+              value="${escapeApkHtml(initialUrl)}"
+              autocomplete="url"
+              inputmode="url"
+              spellcheck="false"
+              required
+            />
+            <span style="font-size:0.74rem;color:var(--text-muted);margin-top:0.25rem;display:block;">
+              Ingresa el dominio HTTPS de tu CRM (o IP local ej. <code>http://192.168.1.10:3000</code>).
+            </span>
+          </div>
+
+          <div id="apk-server-status" style="display:none;font-size:0.8rem;padding:0.65rem 0.8rem;border-radius:0.75rem;"></div>
+
+          <button type="submit" class="btn btn-primary" id="btn-apk-connect" style="width:100%;padding:0.78rem;display:inline-flex;align-items:center;justify-content:center;gap:0.45rem;">
+            ${svgIcon('externalLink', 16)}
+            <span>Conectar al CRM</span>
+          </button>
+
+          <button type="button" class="btn btn-secondary" id="btn-apk-direct-open" style="display:none;width:100%;padding:0.65rem;font-size:0.82rem;">
+            Abrir de todos modos
+          </button>
+        </form>
+
+        ${
+          recentServers.length > 0
+            ? `
+          <div style="margin-top:1.25rem;padding-top:1rem;border-top:1px solid var(--widget-border);">
+            <span style="font-size:0.72rem;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:var(--text-muted);display:block;margin-bottom:0.55rem;">
+              Servidores Recientes
+            </span>
+            <div style="display:flex;flex-direction:column;gap:0.45rem;">
+              ${recentServers
+                .map(
+                  (srv) => `
+                <button type="button" class="demo-account-chip js-apk-recent-server" data-url="${escapeApkHtml(srv)}" style="justify-content:space-between;">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:0.8rem;">${escapeApkHtml(srv)}</span>
+                  <span class="badge">Conectar</span>
+                </button>
+              `
+                )
+                .join('')}
+            </div>
+          </div>
+        `
+            : ''
+        }
+      </div>
+    </div>
+  `;
+
+  let cancelledAuto = false;
+  const urlInput = document.getElementById('apk-server-url-input') as HTMLInputElement | null;
+  const statusEl = document.getElementById('apk-server-status') as HTMLElement | null;
+  const connectBtn = document.getElementById('btn-apk-connect') as HTMLButtonElement | null;
+  const directBtn = document.getElementById('btn-apk-direct-open') as HTMLButtonElement | null;
+  const autoBanner = document.getElementById('apk-autoconnect-banner') as HTMLElement | null;
+
+  const setStatus = (msg: string, kind: 'info' | 'error' | 'success') => {
+    if (!statusEl) return;
+    statusEl.style.display = 'block';
+    statusEl.textContent = msg;
+    if (kind === 'error') {
+      statusEl.style.background = 'rgba(239, 68, 68, 0.12)';
+      statusEl.style.color = '#ef4444';
+      statusEl.style.border = '1px solid rgba(239, 68, 68, 0.3)';
+    } else if (kind === 'success') {
+      statusEl.style.background = 'rgba(16, 185, 129, 0.12)';
+      statusEl.style.color = '#10b981';
+      statusEl.style.border = '1px solid rgba(16, 185, 129, 0.3)';
+    } else {
+      statusEl.style.background = 'rgba(99, 102, 241, 0.12)';
+      statusEl.style.color = 'var(--text-main)';
+      statusEl.style.border = '1px solid rgba(99, 102, 241, 0.25)';
+    }
+  };
+
+  const connectToServer = async (rawUrl: string, skipHealthCheck = false) => {
+    const normalized = normalizeServerUrl(rawUrl);
+    if (!normalized) {
+      setStatus('Ingresa una URL válida de tu servidor CRM.', 'error');
+      return;
+    }
+
+    if (connectBtn) {
+      connectBtn.disabled = true;
+      connectBtn.innerHTML = `${svgIcon('refresh', 16)}<span>Conectando...</span>`;
+    }
+    setStatus(`Verificando conexión con ${normalized}...`, 'info');
+
+    if (skipHealthCheck) {
+      saveApkServerUrl(normalized);
+      window.location.href = normalized;
+      return;
+    }
+
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 5000);
+      const res = await fetch(`${normalized}/health`, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      window.clearTimeout(timer);
+
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      if (cancelledAuto) return;
+      saveApkServerUrl(normalized);
+      setStatus('Servidor verificado. Abriendo CRM...', 'success');
+      window.location.href = normalized;
+    } catch (err) {
+      if (autoBanner) autoBanner.style.display = 'none';
+      if (connectBtn) {
+        connectBtn.disabled = false;
+        connectBtn.innerHTML = `${svgIcon('externalLink', 16)}<span>Conectar al CRM</span>`;
+      }
+      if (directBtn) {
+        directBtn.style.display = 'block';
+      }
+      setStatus(
+        `No se pudo verificar ${normalized}/health (${(err as Error).message || 'sin respuesta'}). Revisa la URL o pulsa "Abrir de todos modos".`,
+        'error'
+      );
+    }
+  };
+
+  document.getElementById('apk-theme-toggle')?.addEventListener('click', () => {
+    toggleColorScheme();
+    renderNativeServerSelector(urlInput?.value || initialUrl, false);
+  });
+
+  document.getElementById('btn-apk-cancel-auto')?.addEventListener('click', () => {
+    cancelledAuto = true;
+    if (autoBanner) autoBanner.style.display = 'none';
+    if (connectBtn) {
+      connectBtn.disabled = false;
+      connectBtn.innerHTML = `${svgIcon('externalLink', 16)}<span>Conectar al CRM</span>`;
+    }
+  });
+
+  document.getElementById('apk-server-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    cancelledAuto = false;
+    connectToServer(urlInput?.value || '', false);
+  });
+
+  directBtn?.addEventListener('click', () => {
+    cancelledAuto = false;
+    connectToServer(urlInput?.value || '', true);
+  });
+
+  document.querySelectorAll('.js-apk-recent-server').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetUrl = btn.getAttribute('data-url') || '';
+      if (urlInput) urlInput.value = targetUrl;
+      cancelledAuto = false;
+      connectToServer(targetUrl, false);
+    });
+  });
+
+  if (autoConnect && initialUrl) {
+    connectToServer(initialUrl, false);
+  }
+}
+
 // ============================================================================
 // ARRANQUE INICIAL DE LA APLICACIÓN
 // ============================================================================
 async function bootstrapApp(): Promise<void> {
+  // Activar gestos táctiles y soporte nativo del botón/gesto Atrás de Android
+  setupMobileGesturesAndAndroidBack();
+
   // Soporte para acceso directo 1-clic (SSO) desde el Panel Maestro (app.midominio.com)
   const urlParams = new URLSearchParams(window.location.search);
+
+  // Si estamos en el cascarón local de la APK Android (Capacitor), mostrar/conectar al selector de servidor
+  if (isCapacitorLocalShell()) {
+    const forceSelect = urlParams.get('select_server') === '1';
+    const savedServerUrl = localStorage.getItem(APK_SERVER_STORAGE_KEY) || '';
+    renderNativeServerSelector(savedServerUrl, !forceSelect && Boolean(savedServerUrl));
+    return;
+  }
   const ssoToken = urlParams.get('sso');
   if (ssoToken) {
     localStorage.setItem('nexus_crm_token', ssoToken);
