@@ -158,7 +158,7 @@ export async function createSystemChatEvent(
 async function sendViaOctuviaApi(
   recipient: string,
   payload: Record<string, any>
-): Promise<{ sent: boolean; viaOctuvia: boolean }> {
+): Promise<{ sent: boolean; viaOctuvia: boolean; messageId?: string }> {
   try {
     const connRes = await db.query<any>(
       `SELECT wa_active_mode, octuvia_api_key, octuvia_account_id, wa_access_token
@@ -182,8 +182,11 @@ async function sendViaOctuviaApi(
     if (!r.ok) {
       const errTxt = await r.text().catch(() => '');
       console.warn('[BOT-OCTUVIA] Error enviando mensaje de bot:', r.status, errTxt.slice(0, 250));
+      return { sent: false, viaOctuvia: true };
     }
-    return { sent: r.ok, viaOctuvia: true };
+    const json = (await r.json().catch(() => ({}))) as any;
+    const messageId = String(json?.id || json?.data?.id || json?.platform_message_id || '');
+    return { sent: true, viaOctuvia: true, messageId };
   } catch {
     return { sent: false, viaOctuvia: false };
   }
@@ -206,13 +209,22 @@ async function dispatchBotOutboundMessage(
   if (!cleanText && !opts?.media_url && !opts?.octuviaPayload) return;
 
   let deliveryVia = 'wa-chatbot';
+  let botWaMsgId = '';
   try {
-    const oct = opts?.octuviaPayload
+    let oct = opts?.octuviaPayload
       ? await sendViaOctuviaApi(conversation.contact_handle, opts.octuviaPayload)
       : await sendViaOctuviaApi(conversation.contact_handle, { type: 'text', text: { body: cleanText } });
 
+    if (oct.viaOctuvia && !oct.sent && opts?.octuviaPayload && cleanText) {
+      oct = await sendViaOctuviaApi(conversation.contact_handle, {
+        type: 'text',
+        text: { body: cleanText },
+      });
+    }
+
     if (oct.viaOctuvia) {
       deliveryVia = 'wa-api';
+      botWaMsgId = oct.messageId || '';
     } else if (conversation.channel === 'whatsapp') {
       await sendWhatsAppQrDirectMessage(conversation.contact_handle, cleanText || opts?.media_url || '').catch(() => {});
       deliveryVia = 'wa-chatbot';
@@ -242,8 +254,8 @@ async function dispatchBotOutboundMessage(
   const timeLabel = nowTimeLabel();
   const ins = await db.query(
     `INSERT INTO omnichannel_messages
-       (conversation_id, sender_type, sender_name, body, delivery_via, time_label, delivery_status, media_type, media_url, media_filename)
-     VALUES ($1, 'chatbot', 'Bot CRM', $2, $3, $4, 'delivered', $5, $6, $7)
+       (conversation_id, sender_type, sender_name, body, delivery_via, time_label, delivery_status, media_type, media_url, media_filename, wa_message_id)
+     VALUES ($1, 'chatbot', 'Bot CRM', $2, $3, $4, 'sent', $5, $6, $7, $8)
      RETURNING *`,
     [
       conversation.id,
@@ -253,6 +265,7 @@ async function dispatchBotOutboundMessage(
       opts?.media_type || 'none',
       opts?.media_url || '',
       opts?.media_filename || '',
+      botWaMsgId,
     ]
   );
 

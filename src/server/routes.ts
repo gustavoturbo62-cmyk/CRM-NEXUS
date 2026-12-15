@@ -786,11 +786,66 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
           emitRealtimeEvent('message.status', {
             conversationId: row.conversation_id,
             messageId: row.id,
+            deliveryStatus: row.delivery_status,
             delivery_status: row.delivery_status,
           });
         }
       }
       res.status(200).json({ received: true, statusUpdated: nextStatus });
+      return;
+    }
+
+    // Manejar reacciones entrantes reales desde WhatsApp / Octuvia
+    const reactionObj =
+      (msgObj?.content && typeof msgObj.content === 'object' ? msgObj.content.reaction : null) ||
+      msgObj?.reaction ||
+      objData?.reaction;
+    if (
+      eventType === 'message.reaction' ||
+      String(msgObj?.type || '').toLowerCase() === 'reaction' ||
+      (reactionObj && typeof reactionObj === 'object')
+    ) {
+      const targetExtId = String(
+        reactionObj?.message_id ||
+          reactionObj?.target_message_id ||
+          msgObj?.reply_to ||
+          msgObj?.id ||
+          ''
+      ).trim();
+      const reactEmoji = String(reactionObj?.emoji || msgObj?.emoji || '').trim();
+      if (targetExtId) {
+        const targetRes = await db.query(
+          'SELECT * FROM omnichannel_messages WHERE wa_message_id = $1 LIMIT 1',
+          [targetExtId]
+        );
+        if (targetRes.rowCount > 0) {
+          const targetMsg = targetRes.rows[0];
+          let current: Array<{ emoji: string; user_id?: number; user_name?: string }> = [];
+          try {
+            if (Array.isArray(targetMsg.reactions_json)) current = targetMsg.reactions_json;
+            else if (typeof targetMsg.reactions_json === 'string')
+              current = JSON.parse(targetMsg.reactions_json || '[]');
+          } catch {
+            current = [];
+          }
+          // Reemplazar o quitar reacción del contacto (user_id: 0)
+          current = current.filter((r) => Number(r.user_id || 0) !== 0);
+          if (reactEmoji) {
+            current.push({ emoji: reactEmoji, user_id: 0, user_name: 'Contacto' });
+          }
+          const updReact = await db.query(
+            `UPDATE omnichannel_messages SET reactions_json = $1::jsonb WHERE id = $2 RETURNING *`,
+            [JSON.stringify(current), targetMsg.id]
+          );
+          if (updReact.rows[0]) {
+            emitRealtimeEvent('message.edited', {
+              conversationId: updReact.rows[0].conversation_id,
+              message: updReact.rows[0],
+            });
+          }
+        }
+      }
+      res.status(200).json({ received: true, reaction: reactEmoji || 'removed' });
       return;
     }
 
@@ -954,10 +1009,11 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
         await db.query('SELECT * FROM omnichannel_conversations WHERE id = $1', [convId])
       ).rows[0];
 
+      const incomingWaMsgId = String(msgObj?.id || msgObj?.platform_message_id || '').trim();
       const insMsg = await db.query(
         `INSERT INTO omnichannel_messages
-           (conversation_id, sender_type, sender_name, body, delivery_via, time_label, delivery_status, media_type, media_url, media_filename, media_mimetype)
-         VALUES ($1, 'contact', $2, $3, 'wa-api', $4, 'read', $5, $6, $7, $8) RETURNING *`,
+           (conversation_id, sender_type, sender_name, body, delivery_via, time_label, delivery_status, media_type, media_url, media_filename, media_mimetype, wa_message_id)
+         VALUES ($1, 'contact', $2, $3, 'wa-api', $4, 'read', $5, $6, $7, $8, $9) RETURNING *`,
         [
           convId,
           senderName,
@@ -967,6 +1023,7 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
           incomingMediaUrl,
           incomingMediaFilename,
           incomingMediaMimetype,
+          incomingWaMsgId,
         ]
       );
       emitRealtimeEvent('message.new', {
@@ -1954,7 +2011,8 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
 
           if (octResp) {
             if (octResp.ok) {
-              initialDeliveryStatus = 'delivered';
+              // Empezar en 'sent' (1 check) para que los webhooks reales message.delivered / message.read actualicen los checks
+              initialDeliveryStatus = 'sent';
               const octJson = (await octResp.json().catch(() => ({}))) as any;
               waMsgId = String(
                 octJson?.id || octJson?.data?.id || octJson?.platform_message_id || ''
@@ -2384,10 +2442,42 @@ router.post('/api/inbox/messages/:id/react', requireAuth, async (req: Authentica
     const existingIdx = current.findIndex(
       (r) => r.emoji === emoji && Number(r.user_id || 0) === Number(userId)
     );
-    if (existingIdx >= 0) {
+    const removing = existingIdx >= 0;
+    if (removing) {
       current.splice(existingIdx, 1);
     } else {
+      // Mantener una reacción activa por agente (como WhatsApp)
+      current = current.filter((r) => Number(r.user_id || 0) !== Number(userId));
       current.push({ emoji, user_id: userId, user_name: userName });
+    }
+
+    // Enviar o quitar reacción real en WhatsApp vía Octuvia API si el mensaje tiene wa_message_id (msg_...)
+    const extMsgId = String(msg.wa_message_id || '').trim();
+    if (extMsgId) {
+      try {
+        const connRes = await db.query(
+          'SELECT wa_active_mode, octuvia_api_key FROM channel_connections WHERE id = 1'
+        );
+        const connRow = connRes.rows[0];
+        if (connRow?.wa_active_mode === 'api' && connRow?.octuvia_api_key) {
+          const reactUrl = `https://api.octuvia.com/v1/messages/${encodeURIComponent(extMsgId)}/reactions`;
+          const octReactResp = await fetch(reactUrl, {
+            method: removing ? 'DELETE' : 'POST',
+            headers: {
+              Authorization: `Bearer ${connRow.octuvia_api_key}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            ...(removing ? {} : { body: JSON.stringify({ emoji }) }),
+          });
+          if (!octReactResp.ok) {
+            const errTxt = await octReactResp.text().catch(() => '');
+            console.warn('[OCTUVIA-REACT] Respuesta:', octReactResp.status, errTxt.slice(0, 200));
+          }
+        }
+      } catch (rErr) {
+        console.warn('[OCTUVIA-REACT] Error enviando reacción:', (rErr as Error).message);
+      }
     }
 
     const updRes = await db.query(

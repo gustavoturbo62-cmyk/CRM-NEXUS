@@ -4720,20 +4720,23 @@ export function bindOmnichannelInboxEvents(callbacks: {
         const data = JSON.parse(ev.data) as {
           messageId: number;
           conversationId: number;
-          deliveryStatus: 'sent' | 'delivered' | 'read';
+          deliveryStatus?: 'sent' | 'delivered' | 'read';
+          delivery_status?: 'sent' | 'delivered' | 'read';
         };
+        const resolved = data.deliveryStatus || data.delivery_status;
+        if (!resolved) return;
         const msg = sub.messages.find((m) => m.id === data.messageId);
         if (msg) {
-          msg.delivery_status = data.deliveryStatus;
+          msg.delivery_status = resolved;
         }
         const cached = conversationMessagesCache.get(data.conversationId);
         if (cached) {
           const cm = cached.find((m) => m.id === data.messageId);
-          if (cm) cm.delivery_status = data.deliveryStatus;
+          if (cm) cm.delivery_status = resolved;
         }
         const checkEl = document.querySelector(`[data-delivery-checks="${data.messageId}"]`);
         if (checkEl) {
-          checkEl.outerHTML = renderDeliveryChecks(data.deliveryStatus, data.messageId);
+          checkEl.outerHTML = renderDeliveryChecks(resolved, data.messageId);
         }
       } catch {}
     });
