@@ -3160,9 +3160,13 @@ function bindWorkspaceEvents(): void {
       });
       if (!ok) return;
       const btn = document.getElementById('btn-apply-github-update') as HTMLButtonElement | null;
-      if (btn) btn.disabled = true;
+      const originalHtml = btn?.innerHTML || '';
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `${svgIcon('refresh', 15)} <span>Actualizando...</span>`;
+      }
       try {
-        showSystemToast('Actualizando...', 'Creando backup automático y descargando código desde GitHub...', 'info');
+        showSystemToast('Actualizando...', 'Creando backup automático, descargando código de GitHub y compilando (20-40s)...', 'info');
         const res = await apiFetch<{
           ok: boolean;
           message: string;
@@ -3170,19 +3174,37 @@ function bindWorkspaceEvents(): void {
           backupPath: string;
         }>('/api/system/apply-update', {
           method: 'POST',
-          body: JSON.stringify({ autoRestart: false }),
+          body: JSON.stringify({ autoRestart: true }),
         });
         showSystemToast(
           `Actualizado a v${res.newVersion}`,
-          `${res.message} Recarga la página o reinicia el servicio para aplicar cambios de servidor.`,
+          `${res.message} Reiniciando servidor y recargando automáticamente...`,
           'success'
         );
-        state.updateStatus = await apiFetch<NonNullable<AppState['updateStatus']>>('/api/system/update-status');
-        renderMainWorkspace();
+        // Esperar a que el contenedor reinicie y recargar automáticamente
+        const waitForServerAndReload = async () => {
+          await new Promise((r) => setTimeout(r, 2500));
+          for (let attempt = 0; attempt < 20; attempt++) {
+            try {
+              const health = await fetch('/health', { cache: 'no-store' });
+              if (health.ok) {
+                window.location.reload();
+                return;
+              }
+            } catch {
+              // aún reiniciando
+            }
+            await new Promise((r) => setTimeout(r, 1500));
+          }
+          window.location.reload();
+        };
+        void waitForServerAndReload();
       } catch (err) {
         showSystemToast('Error al actualizar', (err as Error).message, 'danger');
-      } finally {
-        if (btn) btn.disabled = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = originalHtml;
+        }
       }
     });
 

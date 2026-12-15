@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -58,23 +59,52 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-async function runCmd(cmd: string, args: string[], timeoutMs = 180000): Promise<string> {
+async function runCmd(
+  cmd: string,
+  args: string[],
+  timeoutMs = 180000,
+  extraEnv?: Record<string, string>
+): Promise<string> {
   const { stdout, stderr } = await execFileAsync(cmd, args, {
     cwd: process.cwd(),
     timeout: timeoutMs,
     windowsHide: true,
     shell: process.platform === 'win32',
+    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
   });
   return `${stdout || ''}${stderr ? `\n${stderr}` : ''}`.trim();
+}
+
+const DEPLOYED_COMMIT_FILE = () => path.join(process.cwd(), 'data', '.deployed-commit');
+
+function saveDeployedCommit(sha: string): void {
+  const clean = String(sha || '').trim().slice(0, 7);
+  if (!clean) return;
+  try {
+    const dir = path.dirname(DEPLOYED_COMMIT_FILE());
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(DEPLOYED_COMMIT_FILE(), clean, 'utf-8');
+  } catch {
+    // ignore
+  }
 }
 
 export async function getLocalGitCommit(): Promise<string> {
   try {
     const out = await runCmd('git', ['rev-parse', '--short', 'HEAD'], 10000);
-    return out.split(/\s+/)[0] || '';
+    const sha = out.split(/\s+/)[0] || '';
+    if (sha) return sha;
   } catch {
-    return '';
+    // fallback to saved deployed commit (Docker mode)
   }
+  try {
+    if (fs.existsSync(DEPLOYED_COMMIT_FILE())) {
+      return fs.readFileSync(DEPLOYED_COMMIT_FILE(), 'utf-8').trim().slice(0, 7);
+    }
+  } catch {
+    // ignore
+  }
+  return '';
 }
 
 export async function checkGitHubUpdates(): Promise<GitHubUpdateCheckResult> {
@@ -241,38 +271,124 @@ export async function applySafeGitHubUpdate(): Promise<{
   const backupPath = await createPreUpdateBackup(previousVersion);
   logs.push(`[1/4] Backup de seguridad creado en: ${backupPath}`);
 
-  // 2. Verificar que exista git y remoto configurado
+  // 2. Descargar solo código desde GitHub sin tocar nunca ./data, .env ni PostgreSQL
   const gitDir = path.join(process.cwd(), '.git');
-  if (!fs.existsSync(gitDir)) {
-    throw new Error(
-      `Esta instancia no está inicializada como repositorio Git. En Docker, actualiza reconstruyendo la imagen desde ${cfg.repoUrl} (tus datos en el volumen /app/data y PostgreSQL permanecen intactos).`
-    );
-  }
+  let deployedSha = '';
 
-  // Asegurar que el remoto origin apunte al repositorio configurado
-  try {
-    const currentOrigin = await runCmd('git', ['remote', 'get-url', 'origin'], 10000);
-    if (!currentOrigin.includes(cfg.repo)) {
-      await runCmd('git', ['remote', 'set-url', 'origin', cfg.cloneUrl], 10000);
-      logs.push(`[2/4] Remoto origin actualizado a ${cfg.cloneUrl}`);
+  if (fs.existsSync(gitDir)) {
+    // Modo Git nativo (VPS / Local)
+    try {
+      const currentOrigin = await runCmd('git', ['remote', 'get-url', 'origin'], 10000);
+      if (!currentOrigin.includes(cfg.repo)) {
+        await runCmd('git', ['remote', 'set-url', 'origin', cfg.cloneUrl], 10000);
+        logs.push(`[2/4] Remoto origin actualizado a ${cfg.cloneUrl}`);
+      }
+    } catch {
+      await runCmd('git', ['remote', 'add', 'origin', cfg.cloneUrl], 10000);
+      logs.push(`[2/4] Remoto origin configurado en ${cfg.cloneUrl}`);
     }
-  } catch {
-    await runCmd('git', ['remote', 'add', 'origin', cfg.cloneUrl], 10000);
-    logs.push(`[2/4] Remoto origin configurado en ${cfg.cloneUrl}`);
+
+    await runCmd('git', ['fetch', 'origin', cfg.branch], 60000);
+    await runCmd('git', ['reset', '--hard', `origin/${cfg.branch}`], 30000);
+    deployedSha = await getLocalGitCommit();
+    if (deployedSha) saveDeployedCommit(deployedSha);
+    logs.push(`[2/4] Código actualizado desde origin/${cfg.branch} (./data y .env 100% preservados).`);
+  } else {
+    // Modo Docker / sin .git: descarga tarball oficial de GitHub y copia SOLO rutas de código
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-crm-update-'));
+    const tarballPath = path.join(tmpRoot, 'release.tar.gz');
+    const extractDir = path.join(tmpRoot, 'extracted');
+    fs.mkdirSync(extractDir, { recursive: true });
+
+    try {
+      const headers: Record<string, string> = {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'NexusCRM-Updater',
+      };
+      if (cfg.token) {
+        headers.Authorization = `Bearer ${cfg.token}`;
+      }
+
+      const tarballUrl = `https://api.github.com/repos/${cfg.repo}/tarball/${encodeURIComponent(cfg.branch)}`;
+      const resp = await fetch(tarballUrl, { headers, redirect: 'follow' });
+      if (!resp.ok) {
+        throw new Error(`No se pudo descargar el paquete desde GitHub (HTTP ${resp.status}).`);
+      }
+      const buf = Buffer.from(await resp.arrayBuffer());
+      fs.writeFileSync(tarballPath, buf);
+
+      await execFileAsync('tar', ['-xzf', tarballPath, '-C', extractDir], {
+        timeout: 120000,
+        windowsHide: true,
+      });
+
+      const entries = fs
+        .readdirSync(extractDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory());
+      if (entries.length === 0) {
+        throw new Error('El paquete descargado de GitHub no contiene una carpeta raíz válida.');
+      }
+
+      const repoRootDir = path.join(extractDir, entries[0].name);
+      // GitHub nombra el directorio raíz como "<owner>-<repo>-<shortSha>"
+      const shaMatch = entries[0].name.match(/-([a-f0-9]{7,40})$/i);
+      if (shaMatch?.[1]) {
+        deployedSha = shaMatch[1].slice(0, 7);
+      }
+
+      // Lista blanca estricta: SOLO código y manifiestos de compilación (JAMÁS ./data, .env ni BD)
+      const safeEntries = [
+        'src',
+        'scripts',
+        'package.json',
+        'package-lock.json',
+        'tsconfig.json',
+        'tsconfig.server.json',
+        'tsconfig.client.json',
+      ];
+
+      for (const rel of safeEntries) {
+        const fromPath = path.join(repoRootDir, rel);
+        const toPath = path.join(process.cwd(), rel);
+        if (fs.existsSync(fromPath)) {
+          fs.cpSync(fromPath, toPath, { recursive: true, force: true });
+        }
+      }
+
+      if (deployedSha) saveDeployedCommit(deployedSha);
+      logs.push(
+        `[2/4] Código sincronizado vía tarball GitHub (${cfg.repo}@${cfg.branch}${deployedSha ? ` ${deployedSha}` : ''}) sin tocar ./data, .env ni PostgreSQL.`
+      );
+    } finally {
+      try {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    }
   }
 
-  // Descargar cambios de GitHub sin tocar nunca archivos ignorados (data/, .env)
-  await runCmd('git', ['fetch', 'origin', cfg.branch], 60000);
-  await runCmd('git', ['reset', '--hard', `origin/${cfg.branch}`], 30000);
-  logs.push(`[2/4] Código actualizado desde origin/${cfg.branch} (./data y .env 100% preservados).`);
+  // 3. Instalar dependencias (incluyendo devDependencies para tsc/esbuild incluso con NODE_ENV=production) y compilar
+  await runCmd('npm', ['install', '--include=dev', '--no-audit', '--no-fund'], 300000, {
+    NODE_ENV: 'development',
+  });
+  logs.push('[3/4] Dependencias y herramientas de compilación verificadas.');
 
-  // 3. Instalar dependencias si cambiaron y compilar
-  await runCmd('npm', ['install', '--no-audit', '--no-fund'], 180000);
-  logs.push('[3/4] Dependencias verificadas.');
-
-  await runCmd('npm', ['run', 'build'], 180000);
+  await runCmd('npm', ['run', 'build'], 300000, {
+    NODE_ENV: 'development',
+  });
   const newVersion = getLocalPackageVersion();
   logs.push(`[4/4] Compilación exitosa (v${previousVersion} -> v${newVersion}).`);
+
+  // Sincronizar versión registrada en system_settings para reflejar estado actualizado
+  try {
+    await db.query(
+      `UPDATE system_settings SET latest_available_version = $1 WHERE id = 1`,
+      [newVersion]
+    );
+  } catch {
+    // ignore
+  }
 
   return {
     ok: true,
