@@ -1148,6 +1148,12 @@ export function renderBotBuilderModuleHtml(
                           <label class="form-label">Pantalla inicial (Screen ID)</label>
                           <input type="text" class="form-control js-node-prop" data-prop="flow_screen" value="${escapeHtml(selectedNode.flow_screen || 'WELCOME')}" ${canEdit ? '' : 'disabled'} />
                         </div>
+                        <div class="m3-prop-card" style="background:color-mix(in srgb, #10b981 10%, var(--surface));border-color:color-mix(in srgb, #10b981 26%, transparent);">
+                          <span style="font-size:0.74rem;font-weight:700;color:#059669;display:block;margin-bottom:0.2rem;">Guardado automático en CRM</span>
+                          <span class="text-muted" style="font-size:0.72rem;line-height:1.4;display:block;">
+                            Al enviarse el formulario desplegable nativo de WhatsApp, los campos (nombre, correo, empresa, teléfono, DNI/RUC, dirección y campos extra) se guardan automáticamente en la ficha del contacto CRM.
+                          </span>
+                        </div>
                         `
                         : ''
                     }

@@ -970,9 +970,48 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
       incomingLocationText = `${locName ? `${locName} ` : ''}https://maps.google.com/?q=${lat},${lng}`;
     }
 
+    // Extraer datos estructurados de WhatsApp Flow (formulario nativo desplegable dentro de WhatsApp)
+    let flowReplyData: Record<string, any> | null = null;
+    let flowReplySummary = '';
+    const rawFlowReply =
+      contentObj?.flow_reply ??
+      msgObj?.interactive?.nfm_reply?.response_json ??
+      msgObj?.interactive?.nfm_reply;
+    if (rawFlowReply) {
+      let parsed: any = rawFlowReply;
+      if (typeof parsed === 'string') {
+        try {
+          parsed = JSON.parse(parsed);
+        } catch {
+          parsed = null;
+        }
+      }
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.response_json === 'string') {
+          try {
+            parsed = JSON.parse(parsed.response_json);
+          } catch {
+            // keep outer
+          }
+        } else if (parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data)) {
+          parsed = parsed.data;
+        }
+        const entries = Object.entries(parsed).filter(
+          ([k, v]) => k !== 'flow_token' && v !== null && v !== undefined && String(v).trim() !== ''
+        );
+        if (entries.length > 0) {
+          flowReplyData = Object.fromEntries(entries);
+          flowReplySummary =
+            'Formulario WhatsApp recibido:\n' +
+            entries.map(([k, v]) => `• ${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`).join('\n');
+        }
+      }
+    }
+
     // Extraer texto limpio (incluyendo interactive_reply y flow_reply oficiales de Octuvia)
     let incomingText =
       incomingLocationText ||
+      flowReplySummary ||
       extractOctuviaString(contentObj?.interactive_reply?.title) ||
       extractOctuviaString(contentObj?.interactive_reply?.id) ||
       extractOctuviaString(contentObj?.flow_reply) ||
@@ -1093,6 +1132,109 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
         message: insMsg.rows[0],
         conversation: convRow,
       });
+
+      // Si el cliente envió un formulario nativo WhatsApp Flow, guardar automáticamente todos sus datos en el CRM
+      if (flowReplyData && Object.keys(flowReplyData).length > 0) {
+        try {
+          const cleanPhone = String(senderHandle || '').replace(/\D+/g, '');
+          const existingContact = await db.query<any>(
+            `SELECT * FROM crm_contacts
+             WHERE ($1 <> '' AND regexp_replace(phone, '\\D', '', 'g') = $1)
+                OR LOWER(full_name) = LOWER($2)
+             ORDER BY id ASC LIMIT 1`,
+            [cleanPhone, senderName]
+          );
+          let contactId: number;
+          let existingCustom: Record<string, any> = {};
+          if (existingContact.rowCount > 0) {
+            contactId = existingContact.rows[0].id;
+            const rawCf = existingContact.rows[0].custom_fields_json;
+            if (rawCf && typeof rawCf === 'object') existingCustom = { ...rawCf };
+            else if (typeof rawCf === 'string') {
+              try {
+                existingCustom = JSON.parse(rawCf) || {};
+              } catch {
+                existingCustom = {};
+              }
+            }
+          } else {
+            const insC = await db.query<{ id: number }>(
+              `INSERT INTO crm_contacts (full_name, phone, contact_type) VALUES ($1, $2, 'individual') RETURNING id`,
+              [senderName, senderHandle]
+            );
+            contactId = insC.rows[0].id;
+          }
+
+          const updates: Record<string, string> = {};
+          const savedLabels: string[] = [];
+          for (const [rawKey, rawVal] of Object.entries(flowReplyData)) {
+            const val = typeof rawVal === 'object' ? JSON.stringify(rawVal) : String(rawVal).trim();
+            if (!val) continue;
+            const k = rawKey
+              .toLowerCase()
+              .normalize('NFD')
+              .replace(/[\u0300-\u036f]/g, '')
+              .replace(/[^a-z0-9_]/g, '');
+
+            if (['name', 'nombre', 'fullname', 'nombrecompleto', 'nombres', 'cliente'].includes(k)) {
+              updates.full_name = val.slice(0, 160);
+              savedLabels.push('Nombre');
+            } else if (['email', 'correo', 'mail', 'correoelectronico', 'e_mail'].includes(k)) {
+              updates.email = val.slice(0, 160);
+              savedLabels.push('Correo');
+            } else if (['company', 'empresa', 'razonsocial', 'negocio', 'compania'].includes(k)) {
+              updates.company = val.slice(0, 160);
+              savedLabels.push('Empresa');
+            } else if (['phone', 'telefono', 'celular', 'movil', 'whatsapp'].includes(k)) {
+              updates.phone = val.slice(0, 60);
+              savedLabels.push('Teléfono');
+            } else if (['dni', 'ruc', 'taxid', 'documento', 'cedula', 'nit'].includes(k)) {
+              updates.tax_id = val.slice(0, 40);
+              savedLabels.push('DNI/RUC');
+            } else if (['job', 'cargo', 'puesto', 'jobposition'].includes(k)) {
+              updates.job_position = val.slice(0, 120);
+              savedLabels.push('Cargo');
+            } else if (['address', 'direccion', 'ciudad', 'distrito', 'ubicacion'].includes(k)) {
+              updates.address = val.slice(0, 240);
+              savedLabels.push('Dirección');
+            } else if (['website', 'web', 'sitioweb', 'url'].includes(k)) {
+              updates.website = val.slice(0, 180);
+              savedLabels.push('Web');
+            } else {
+              existingCustom[rawKey] = val;
+              savedLabels.push(rawKey);
+            }
+          }
+
+          const setParts: string[] = ['custom_fields_json = $1::jsonb', 'updated_at = CURRENT_TIMESTAMP'];
+          const params: any[] = [JSON.stringify(existingCustom)];
+          for (const [col, val] of Object.entries(updates)) {
+            params.push(val);
+            setParts.push(`${col} = $${params.length}`);
+          }
+          params.push(contactId);
+          await db.query(`UPDATE crm_contacts SET ${setParts.join(', ')} WHERE id = $${params.length}`, params);
+
+          if (updates.full_name) {
+            await db.query(`UPDATE omnichannel_conversations SET contact_name = $1 WHERE id = $2`, [
+              updates.full_name,
+              convId,
+            ]);
+          }
+
+          const { createSystemChatEvent } = await import('./bot-engine');
+          await createSystemChatEvent(
+            convId,
+            'crm_contact_updated',
+            `Datos del formulario WhatsApp guardados en CRM (${savedLabels.join(', ')})`,
+            { contact_id: contactId, fields: flowReplyData },
+            'Bot CRM'
+          );
+          emitRealtimeEvent('conversation.update', { conversationId: convId, contactId });
+        } catch (flowSaveErr) {
+          console.error('[OCTUVIA-WEBHOOK] Error guardando flow_reply en CRM:', (flowSaveErr as Error).message);
+        }
+      }
 
       import('./bot-engine')
         .then(({ handleIncomingMessageForBot }) => handleIncomingMessageForBot(convId, incomingText))
