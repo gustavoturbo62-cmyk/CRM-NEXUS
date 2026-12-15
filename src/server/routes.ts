@@ -723,6 +723,41 @@ router.get('/api/octuvia/templates', requireAuth, async (req: AuthenticatedReque
   }
 });
 
+function extractOctuviaString(val: any): string {
+  if (val == null) return '';
+  if (typeof val === 'string') return val.trim();
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (typeof val === 'object') {
+    const candidates = [
+      val.body,
+      val.text,
+      val.caption,
+      val.title,
+      val.message,
+      val.value,
+      val.content,
+    ];
+    for (const c of candidates) {
+      const s = extractOctuviaString(c);
+      if (s) return s;
+    }
+  }
+  return '';
+}
+
+function formatLocalTimeHHMM(): string {
+  try {
+    return new Intl.DateTimeFormat('es-PE', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone: process.env.TZ || 'America/Lima',
+    }).format(new Date());
+  } catch {
+    return new Date().toTimeString().slice(0, 5);
+  }
+}
+
 router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
   try {
     const body = req.body || {};
@@ -730,7 +765,7 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
     const rootData = body.data || body.payload || body;
     const objData = rootData?.object || rootData;
     const msgObj = objData?.message || objData;
-    console.log('[OCTUVIA-WEBHOOK]', eventType, JSON.stringify(body).slice(0, 600));
+    console.log('[OCTUVIA-WEBHOOK]', eventType, JSON.stringify(body).slice(0, 800));
 
     // Ignorar ecos de mensajes salientes enviados por nosotros mismos
     const direction = String(
@@ -741,48 +776,41 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
       return;
     }
 
-    // Extraer texto o respuesta de botón/lista interactiva de Octuvia (soporta data.object estilo Stripe)
-    const incomingText = String(
-      msgObj?.interactive?.button_reply?.title ||
-        msgObj?.interactive?.button_reply?.id ||
-        msgObj?.interactive?.list_reply?.title ||
-        msgObj?.interactive?.list_reply?.id ||
-        msgObj?.button?.text ||
-        msgObj?.content?.text ||
-        msgObj?.content?.body ||
-        msgObj?.text?.body ||
-        (typeof msgObj?.text === 'string' ? msgObj.text : '') ||
-        msgObj?.body ||
-        msgObj?.caption ||
-        objData?.text ||
-        objData?.body ||
-        ''
-    ).trim();
+    // Extraer texto limpio (sin nunca producir "[object Object]")
+    const incomingText =
+      extractOctuviaString(msgObj?.interactive?.button_reply?.title) ||
+      extractOctuviaString(msgObj?.interactive?.button_reply?.id) ||
+      extractOctuviaString(msgObj?.interactive?.list_reply?.title) ||
+      extractOctuviaString(msgObj?.interactive?.list_reply?.id) ||
+      extractOctuviaString(msgObj?.button?.text) ||
+      extractOctuviaString(msgObj?.content) ||
+      extractOctuviaString(msgObj?.text) ||
+      extractOctuviaString(msgObj?.body) ||
+      extractOctuviaString(msgObj?.caption) ||
+      extractOctuviaString(objData?.text) ||
+      extractOctuviaString(objData?.body);
 
-    const senderHandle = String(
-      msgObj?.from ||
-        msgObj?.from_number ||
-        msgObj?.phone ||
-        msgObj?.sender?.phone ||
-        msgObj?.sender?.id ||
-        msgObj?.contact?.phone ||
-        msgObj?.contact?.wa_id ||
-        objData?.from ||
-        objData?.contact?.phone ||
-        objData?.sender_id ||
-        rootData?.from ||
-        ''
-    ).trim();
+    const senderHandle =
+      extractOctuviaString(msgObj?.from) ||
+      extractOctuviaString(msgObj?.from_number) ||
+      extractOctuviaString(msgObj?.phone) ||
+      extractOctuviaString(msgObj?.sender?.phone) ||
+      extractOctuviaString(msgObj?.sender?.id) ||
+      extractOctuviaString(msgObj?.contact?.phone) ||
+      extractOctuviaString(msgObj?.contact?.wa_id) ||
+      extractOctuviaString(objData?.from) ||
+      extractOctuviaString(objData?.contact?.phone) ||
+      extractOctuviaString(objData?.sender_id) ||
+      extractOctuviaString(rootData?.from);
 
-    const senderName = String(
-      msgObj?.sender?.name ||
-        msgObj?.contact?.name ||
-        msgObj?.profile_name ||
-        objData?.contact?.name ||
-        objData?.sender_name ||
-        senderHandle ||
-        'Cliente Octuvia'
-    ).trim();
+    const senderName =
+      extractOctuviaString(msgObj?.sender?.name) ||
+      extractOctuviaString(msgObj?.contact?.name) ||
+      extractOctuviaString(msgObj?.profile_name) ||
+      extractOctuviaString(objData?.contact?.name) ||
+      extractOctuviaString(objData?.sender_name) ||
+      senderHandle ||
+      'Cliente Octuvia';
 
     const rawPlatform = String(
       msgObj?.platform || objData?.platform || rootData?.platform || body?.platform || 'whatsapp'
@@ -797,7 +825,7 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
         `SELECT id FROM omnichannel_conversations WHERE channel = $1 AND contact_handle = $2 LIMIT 1`,
         [channel, senderHandle]
       );
-      const nowTime = new Date().toTimeString().slice(0, 5);
+      const nowTime = formatLocalTimeHHMM();
       if (existing.rowCount > 0) {
         convId = existing.rows[0].id;
         await db.query(
@@ -1656,6 +1684,32 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
         : '';
     const finalBody = cleanBody || mediaFallbackLabel;
 
+    // Subir/comprimir archivo a Cloudflare R2 (o /uploads local) ANTES de enviar por Octuvia API
+    // para contar con una URL pública real para imágenes, videos, audios y documentos.
+    let storedMediaUrl = media_url || '';
+    let storedMediaFilename = media_filename || '';
+    let storedMediaMimetype = media_mimetype || '';
+    if (hasMedia && storedMediaUrl.startsWith('data:')) {
+      const uploaded = await uploadMediaDataUrl({
+        dataUrl: storedMediaUrl,
+        filename: storedMediaFilename || `${media_type || 'file'}`,
+        mimeType: storedMediaMimetype,
+        folder: 'messages',
+        originalSizeBytes: Number(media_original_size || 0) || undefined,
+      });
+      storedMediaUrl = uploaded.url;
+      storedMediaFilename = storedMediaFilename || uploaded.filename;
+      storedMediaMimetype = storedMediaMimetype || uploaded.mimeType;
+    }
+
+    const publicBaseUrl = String(
+      process.env.CRM_PUBLIC_URL || `${req.protocol}://${req.get('host')}`
+    ).replace(/\/+$/, '');
+    const absoluteMediaUrl =
+      storedMediaUrl && storedMediaUrl.startsWith('/')
+        ? `${publicBaseUrl}${storedMediaUrl}`
+        : storedMediaUrl;
+
     let deliveryVia = 'meta';
     let waMsgId = '';
     let initialDeliveryStatus = 'sent';
@@ -1664,6 +1718,60 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
       deliveryVia = conn.wa_active_mode === 'api' ? 'wa-api' : 'wa-qr';
       if (conn.wa_active_mode === 'api' && conn.octuvia_api_key && conn.octuvia_account_id) {
         try {
+          let octPayload: Record<string, any> = {
+            account_id: conn.octuvia_account_id,
+            to: conv.contact_handle,
+          };
+
+          const locMatch = cleanBody.match(/maps\.google\.com\/\?q=(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)/i);
+          if (hasMedia && absoluteMediaUrl && /^https?:\/\//i.test(absoluteMediaUrl)) {
+            if (media_type === 'image' || media_type === 'sticker') {
+              octPayload = {
+                ...octPayload,
+                type: 'image',
+                image: { link: absoluteMediaUrl, ...(cleanBody ? { caption: cleanBody } : {}) },
+              };
+            } else if (media_type === 'video') {
+              octPayload = {
+                ...octPayload,
+                type: 'video',
+                video: { link: absoluteMediaUrl, ...(cleanBody ? { caption: cleanBody } : {}) },
+              };
+            } else if (media_type === 'audio') {
+              octPayload = {
+                ...octPayload,
+                type: 'audio',
+                audio: { link: absoluteMediaUrl },
+              };
+            } else if (media_type === 'document') {
+              octPayload = {
+                ...octPayload,
+                type: 'document',
+                document: {
+                  link: absoluteMediaUrl,
+                  filename: storedMediaFilename || 'documento.pdf',
+                  ...(cleanBody ? { caption: cleanBody } : {}),
+                },
+              };
+            }
+          } else if (locMatch) {
+            octPayload = {
+              ...octPayload,
+              type: 'location',
+              location: {
+                latitude: Number(locMatch[1]),
+                longitude: Number(locMatch[2]),
+                name: 'Ubicación compartida',
+              },
+            };
+          } else {
+            octPayload = {
+              ...octPayload,
+              type: 'text',
+              text: { body: finalBody },
+            };
+          }
+
           const octResp = await fetch('https://api.octuvia.com/v1/messages', {
             method: 'POST',
             headers: {
@@ -1671,18 +1779,13 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
               'Content-Type': 'application/json',
               Accept: 'application/json',
             },
-            body: JSON.stringify({
-              account_id: conn.octuvia_account_id,
-              to: conv.contact_handle,
-              type: 'text',
-              text: { body: finalBody },
-            }),
+            body: JSON.stringify(octPayload),
           });
           if (octResp.ok) {
             initialDeliveryStatus = 'delivered';
           } else {
             const errTxt = await octResp.text().catch(() => '');
-            console.warn('[OCTUVIA-SEND] Respuesta Octuvia:', octResp.status, errTxt.slice(0, 250));
+            console.warn('[OCTUVIA-SEND] Respuesta Octuvia:', octResp.status, errTxt.slice(0, 300));
           }
         } catch (octErr) {
           console.warn('[OCTUVIA-SEND] Error enviando por Octuvia API:', (octErr as Error).message);
@@ -1728,8 +1831,7 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
       initialDeliveryStatus = 'read';
     }
 
-    const now = new Date();
-    const timeLabel = now.toTimeString().slice(0, 5);
+    const timeLabel = formatLocalTimeHHMM();
 
     // Eliminar mensaje placeholder si existía
     await db.query(
@@ -1750,23 +1852,6 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
         finalReplyMediaUrl = origMsg.rows[0].media_url || finalReplyMediaUrl;
         finalReplyMediaType = origMsg.rows[0].media_type || finalReplyMediaType;
       }
-    }
-
-    // Offload base64 media to Cloudflare R2 (or local /uploads fallback) before persisting in PostgreSQL
-    let storedMediaUrl = media_url || '';
-    let storedMediaFilename = media_filename || '';
-    let storedMediaMimetype = media_mimetype || '';
-    if (hasMedia && storedMediaUrl.startsWith('data:')) {
-      const uploaded = await uploadMediaDataUrl({
-        dataUrl: storedMediaUrl,
-        filename: storedMediaFilename || `${media_type || 'file'}`,
-        mimeType: storedMediaMimetype,
-        folder: 'messages',
-        originalSizeBytes: Number(media_original_size || 0) || undefined,
-      });
-      storedMediaUrl = uploaded.url;
-      storedMediaFilename = storedMediaFilename || uploaded.filename;
-      storedMediaMimetype = storedMediaMimetype || uploaded.mimeType;
     }
 
     const insertedMsg = await db.query(
@@ -1863,8 +1948,7 @@ router.post('/api/inbox/messages/:id/forward', requireAuth, async (req: Authenti
     const userRes = await db.query('SELECT full_name FROM users WHERE id = $1', [req.user!.userId]);
     const agentName = userRes.rows[0]?.full_name || 'Agente';
 
-    const now = new Date();
-    const timeLabel = now.toTimeString().slice(0, 5);
+    const timeLabel = formatLocalTimeHHMM();
 
     let forwardedCount = 0;
     const insertedMessages = [];
@@ -2538,8 +2622,7 @@ router.post('/api/inbox/simulate-incoming', requireAuth, async (req: Authenticat
     };
 
     const incomingBody = customText || sampleMessages[targetChannel] || sampleMessages.whatsapp;
-    const now = new Date();
-    const timeLabel = now.toTimeString().slice(0, 5);
+    const timeLabel = formatLocalTimeHHMM();
 
     const deliveryVia =
       targetChannel === 'whatsapp'
@@ -2623,8 +2706,7 @@ router.post('/api/inbox/whatsapp-broadcast', requireAuth, async (req: Authentica
       `SELECT id FROM omnichannel_conversations WHERE channel = 'whatsapp'`
     );
 
-    const now = new Date();
-    const timeLabel = now.toTimeString().slice(0, 5);
+    const timeLabel = formatLocalTimeHHMM();
 
     for (const row of waConvs.rows) {
       await db.query(

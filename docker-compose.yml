@@ -27,6 +27,7 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
+      TZ: ${TZ:-America/Lima}
       DATABASE_URL: postgresql://${POSTGRES_USER:-nexus}:${POSTGRES_PASSWORD:-cambiar_clave_segura}@postgres:5432/${POSTGRES_DB:-nexus_crm}
       JWT_SECRET: ${JWT_SECRET:-cambia_este_secreto_por_cliente}
       # Almacenamiento Cloudflare R2 (opcional por .env o inyectado desde Panel Maestro)
