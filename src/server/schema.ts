@@ -300,6 +300,7 @@ export async function initializeSchema(): Promise<void> {
     ALTER TABLE omnichannel_messages ADD COLUMN IF NOT EXISTS system_event_meta JSONB NOT NULL DEFAULT '{}'::jsonb;
 
     ALTER TABLE omnichannel_conversations ADD COLUMN IF NOT EXISTS bot_enabled BOOLEAN NOT NULL DEFAULT true;
+    ALTER TABLE omnichannel_conversations ADD COLUMN IF NOT EXISTS octuvia_conversation_id VARCHAR(120) NOT NULL DEFAULT '';
     ALTER TABLE omnichannel_conversations ADD COLUMN IF NOT EXISTS bot_paused_by INTEGER REFERENCES users(id) ON DELETE SET NULL;
 
     -- =========================================================================

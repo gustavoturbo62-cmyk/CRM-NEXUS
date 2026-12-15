@@ -157,7 +157,8 @@ export async function createSystemChatEvent(
  */
 async function sendViaOctuviaApi(
   recipient: string,
-  payload: Record<string, any>
+  payload: Record<string, any>,
+  octuviaConversationId?: string
 ): Promise<{ sent: boolean; viaOctuvia: boolean; messageId?: string }> {
   try {
     const connRes = await db.query<any>(
@@ -170,24 +171,67 @@ async function sendViaOctuviaApi(
     const accountId = String(row.octuvia_account_id || '').trim();
     if (!apiKey || !accountId) return { sent: false, viaOctuvia: false };
 
-    const r = await fetch('https://api.octuvia.com/v1/messages', {
+    let resolvedOctConvId = String(octuviaConversationId || '').trim();
+
+    // Para mensajes interactivos (cta_url, buttons, list, flow), la documentación oficial de Octuvia
+    // usa POST /v1/conversations/{conversation_id}/messages
+    if (payload.type === 'interactive' && !resolvedOctConvId) {
+      try {
+        const listResp = await fetch(
+          `https://api.octuvia.com/v1/conversations?account_id=${encodeURIComponent(accountId)}&limit=50`,
+          { headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' } }
+        );
+        if (listResp.ok) {
+          const listJson = (await listResp.json().catch(() => ({}))) as any;
+          const items = Array.isArray(listJson?.data) ? listJson.data : [];
+          const cleanTarget = recipient.replace(/\D/g, '');
+          const found = items.find((c: any) => {
+            const cid = String(c?.contact?.id || c?.contact?.phone || c?.contact?.whatsapp?.wa_id || '').replace(/\D/g, '');
+            return cid && cleanTarget && (cid === cleanTarget || cid.endsWith(cleanTarget) || cleanTarget.endsWith(cid));
+          });
+          if (found?.id) {
+            resolvedOctConvId = String(found.id);
+          }
+        }
+      } catch {
+        // ignore lookup failure
+      }
+    }
+
+    const useConversationEndpoint = Boolean(payload.type === 'interactive' && resolvedOctConvId);
+    const endpoint = useConversationEndpoint
+      ? `https://api.octuvia.com/v1/conversations/${encodeURIComponent(resolvedOctConvId)}/messages`
+      : 'https://api.octuvia.com/v1/messages';
+    const requestBody = useConversationEndpoint
+      ? payload
+      : { account_id: accountId, to: recipient, ...payload };
+
+    const r = await fetch(endpoint, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify({ account_id: accountId, to: recipient, ...payload }),
+      body: JSON.stringify(requestBody),
     });
     if (!r.ok) {
       const errTxt = await r.text().catch(() => '');
-      console.warn('[BOT-OCTUVIA] Error enviando mensaje de bot:', r.status, errTxt.slice(0, 250));
+      console.warn(
+        `[BOT-OCTUVIA] Error enviando (${endpoint}):`,
+        r.status,
+        errTxt.slice(0, 300),
+        'Body:',
+        JSON.stringify(requestBody).slice(0, 260)
+      );
       return { sent: false, viaOctuvia: true };
     }
     const json = (await r.json().catch(() => ({}))) as any;
     const messageId = String(json?.id || json?.data?.id || json?.platform_message_id || '');
+    console.log(`[BOT-OCTUVIA] Enviado OK (${payload.type}) vía ${useConversationEndpoint ? 'conversations/' + resolvedOctConvId : 'messages'} -> ${messageId}`);
     return { sent: true, viaOctuvia: true, messageId };
-  } catch {
+  } catch (err) {
+    console.warn('[BOT-OCTUVIA] Excepción enviando:', (err as Error).message);
     return { sent: false, viaOctuvia: false };
   }
 }
@@ -196,7 +240,13 @@ async function sendViaOctuviaApi(
  * Envía un mensaje saliente del bot hacia el canal real (Octuvia API o QR/Meta) y lo guarda en omnichannel_messages.
  */
 async function dispatchBotOutboundMessage(
-  conversation: { id: number; channel: string; contact_handle: string; contact_name: string },
+  conversation: {
+    id: number;
+    channel: string;
+    contact_handle: string;
+    contact_name: string;
+    octuvia_conversation_id?: string;
+  },
   text: string,
   opts?: {
     octuviaPayload?: Record<string, any>;
@@ -214,14 +264,23 @@ async function dispatchBotOutboundMessage(
   let botWaMsgId = '';
   try {
     let oct = opts?.octuviaPayload
-      ? await sendViaOctuviaApi(conversation.contact_handle, opts.octuviaPayload)
-      : await sendViaOctuviaApi(conversation.contact_handle, { type: 'text', text: { body: cleanText } });
+      ? await sendViaOctuviaApi(
+          conversation.contact_handle,
+          opts.octuviaPayload,
+          conversation.octuvia_conversation_id
+        )
+      : await sendViaOctuviaApi(
+          conversation.contact_handle,
+          { type: 'text', text: { body: cleanText } },
+          conversation.octuvia_conversation_id
+        );
 
     if (oct.viaOctuvia && !oct.sent && opts?.octuviaPayload && cleanText) {
-      oct = await sendViaOctuviaApi(conversation.contact_handle, {
-        type: 'text',
-        text: { body: cleanText },
-      });
+      oct = await sendViaOctuviaApi(
+        conversation.contact_handle,
+        { type: 'text', text: { body: cleanText } },
+        conversation.octuvia_conversation_id
+      );
     }
 
     if (oct.viaOctuvia) {
@@ -372,7 +431,7 @@ export async function handleIncomingMessageForBot(
 
   // 2. Cargar conversación y validar que el bot no esté pausado manualmente
   const convRes = await db.query<any>(
-    `SELECT id, channel, contact_name, contact_handle, avatar_url, bot_enabled, tags_json
+    `SELECT id, channel, contact_name, contact_handle, avatar_url, bot_enabled, tags_json, octuvia_conversation_id
      FROM omnichannel_conversations WHERE id = $1`,
     [conversationId]
   );

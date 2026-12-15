@@ -1035,6 +1035,10 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
       ? rawPlatform
       : 'whatsapp';
 
+    const octuviaConvId = String(
+      msgObj?.conversation_id || objData?.conversation_id || rootData?.conversation_id || ''
+    ).trim();
+
     if (senderHandle && (incomingText || incomingMediaType !== 'none')) {
       let convId: number;
       const existing = await db.query<{ id: number }>(
@@ -1046,15 +1050,19 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
         convId = existing.rows[0].id;
         await db.query(
           `UPDATE omnichannel_conversations
-           SET last_message_text = $1, last_message_time = $2, unread_count = unread_count + 1, updated_at = CURRENT_TIMESTAMP
+           SET last_message_text = $1,
+               last_message_time = $2,
+               unread_count = unread_count + 1,
+               octuvia_conversation_id = CASE WHEN $4 <> '' THEN $4 ELSE octuvia_conversation_id END,
+               updated_at = CURRENT_TIMESTAMP
            WHERE id = $3`,
-          [incomingText.slice(0, 140), nowTime, convId]
+          [incomingText.slice(0, 140), nowTime, convId, octuviaConvId]
         );
       } else {
         const insConv = await db.query<{ id: number }>(
-          `INSERT INTO omnichannel_conversations (channel, contact_name, contact_handle, unread_count, last_message_text, last_message_time)
-           VALUES ($1, $2, $3, 1, $4, $5) RETURNING id`,
-          [channel, senderName, senderHandle, incomingText.slice(0, 140), nowTime]
+          `INSERT INTO omnichannel_conversations (channel, contact_name, contact_handle, unread_count, last_message_text, last_message_time, octuvia_conversation_id)
+           VALUES ($1, $2, $3, 1, $4, $5, $6) RETURNING id`,
+          [channel, senderName, senderHandle, incomingText.slice(0, 140), nowTime, octuviaConvId]
         );
         convId = insConv.rows[0].id;
       }
