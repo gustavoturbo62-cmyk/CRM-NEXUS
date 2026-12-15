@@ -11990,3 +11990,78 @@ a,
   stroke: #ef4444 !important;
   stroke-width: 3.6 !important;
 }
+
+/* ============================================================================
+   Mobile / Android APK Keyboard, Modal & Bot Builder Touch Polish
+   ============================================================================ */
+.bot-node-h-top,
+.bot-port-out {
+  touch-action: none;
+}
+
+/* Evitar cortes cuando se abre el teclado virtual en Login o en modales <dialog> */
+.login-shell {
+  min-height: 100dvh;
+  max-height: 100dvh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  align-items: safe center;
+}
+
+dialog#global-form-dialog[open],
+dialog#global-confirm-dialog[open] {
+  max-height: calc(100dvh - 1.5rem);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+@media (max-width: 768px) {
+  /* Cabecera compacta de Bot Builder en móvil (no ocupa 40% de la pantalla) */
+  .bot-builder-shell .bot-top-bar {
+    flex-direction: row !important;
+    flex-wrap: wrap !important;
+    gap: 0.45rem !important;
+    padding: 0.55rem 0.7rem !important;
+  }
+
+  .bot-builder-shell .bot-top-bar-left,
+  .bot-builder-shell .bot-top-bar-right {
+    width: 100%;
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 0.4rem !important;
+  }
+
+  .bot-builder-shell .bot-top-bar-left::-webkit-scrollbar,
+  .bot-builder-shell .bot-top-bar-right::-webkit-scrollbar {
+    display: none;
+  }
+
+  .bot-builder-shell .bot-flow-title-input {
+    min-width: 150px;
+    max-width: 190px;
+    flex-shrink: 0;
+  }
+
+  .bot-canvas-hint-pill {
+    display: none;
+  }
+
+  .bot-canvas-controls {
+    bottom: 4.75rem !important;
+    left: 0.75rem !important;
+  }
+
+  .bot-port-out {
+    width: 18px;
+    height: 18px;
+    right: -9px;
+  }
+
+  .bot-port-inline {
+    right: -9px !important;
+  }
+}

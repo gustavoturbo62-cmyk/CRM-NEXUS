@@ -492,7 +492,14 @@ function renderLoginScreen(): void {
     renderLoginScreen();
   });
 
+  const emailInput = document.getElementById('email') as HTMLInputElement | null;
   const pwdInput = document.getElementById('current-password') as HTMLInputElement | null;
+  emailInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && pwdInput) {
+      e.preventDefault();
+      pwdInput.focus();
+    }
+  });
   const togglePwdBtn = document.getElementById('toggle-password-visibility');
   togglePwdBtn?.addEventListener('click', () => {
     if (!pwdInput) return;
@@ -505,7 +512,7 @@ function renderLoginScreen(): void {
     e.preventDefault();
     showSystemToast(
       'Recuperación de Acceso',
-      `Contacte al administrador en ${s.email} o use las credenciales de demostración (Admin123!).`,
+      `Contacte al administrador del sistema en ${s.email} para restablecer su contraseña.`,
       'info'
     );
   });

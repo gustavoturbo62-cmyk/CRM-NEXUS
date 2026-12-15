@@ -2477,12 +2477,14 @@ export function bindBotBuilderEvents(
     });
   };
 
-  // Arrastrar tarjetas de nodos libremente en 2D
+  // Arrastrar tarjetas de nodos libremente en 2D (compatible con Mouse y Touch/APK)
   document.querySelectorAll('.bot-node-card-h').forEach((cardEl) => {
     const card = cardEl as HTMLElement;
-    card.addEventListener('mousedown', (e) => {
+    card.addEventListener('pointerdown', (e: PointerEvent) => {
       const target = e.target as HTMLElement;
       if (target.closest('.bot-port, .js-bot-remove-node, button, input, select')) return;
+      // En pantallas táctiles solo arrastrar desde la cabecera para no interferir con el scroll del lienzo
+      if (e.pointerType === 'touch' && !target.closest('.bot-node-h-top')) return;
       const nodeId = card.getAttribute('data-node-id');
       const flow = getCurrentFlow();
       if (!flow || !nodeId) return;
@@ -2497,7 +2499,7 @@ export function bindBotBuilderEvents(
       const origY = Number(node.pos_y || 140);
       let moved = false;
 
-      const onMove = (ev: MouseEvent) => {
+      const onMove = (ev: PointerEvent) => {
         const dx = (ev.clientX - startClientX) / zoom;
         const dy = (ev.clientY - startClientY) / zoom;
         if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
@@ -2511,8 +2513,9 @@ export function bindBotBuilderEvents(
       };
 
       const onUp = () => {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
         card.classList.remove('is-dragging');
         if (moved) {
           suppressNextNodeClick = true;
@@ -2520,16 +2523,18 @@ export function bindBotBuilderEvents(
         }
       };
 
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
     });
   });
 
-  // Jalar conectores desde cualquier puerto de salida (.js-bot-port-drag) y soltar en cualquier nodo
+  // Jalar conectores desde cualquier puerto de salida (.js-bot-port-drag) — Mouse + Touch/APK
   document.querySelectorAll('.js-bot-port-drag').forEach((portEl) => {
-    portEl.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
+    portEl.addEventListener('pointerdown', (e) => {
+      const pe = e as PointerEvent;
+      pe.preventDefault();
+      pe.stopPropagation();
       if (!stageEl || !svgOverlay) return;
 
       const fromId = portEl.getAttribute('data-port-from') || '';
@@ -2552,7 +2557,8 @@ export function bindBotBuilderEvents(
 
       let hoveredCard: HTMLElement | null = null;
 
-      const onMove = (ev: MouseEvent) => {
+      const onMove = (ev: PointerEvent) => {
+        ev.preventDefault();
         const stageRect = stageEl.getBoundingClientRect();
         const mx = (ev.clientX - stageRect.left) / zoom;
         const my = (ev.clientY - stageRect.top) / zoom;
@@ -2569,9 +2575,10 @@ export function bindBotBuilderEvents(
         }
       };
 
-      const onUp = (ev: MouseEvent) => {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
+      const onUp = (ev: PointerEvent) => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
         livePath.remove();
         if (hoveredCard) hoveredCard.classList.remove('is-drop-target');
 
@@ -2626,8 +2633,9 @@ export function bindBotBuilderEvents(
         rerender();
       };
 
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
+      window.addEventListener('pointermove', onMove, { passive: false });
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
     });
   });
 
