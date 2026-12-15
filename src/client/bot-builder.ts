@@ -28,6 +28,7 @@ export interface BotBuilderState {
   simulatorMessages: string[];
   simulatorTranscript: SimulatedTranscriptItem[];
   flowsDrawerOpen?: boolean;
+  canvasZoom?: number;
   loading: boolean;
 }
 
@@ -558,59 +559,85 @@ export function renderBotBuilderModuleHtml(
                 </div>
                 `
                 : `
-                <div class="bot-dotted-canvas">
-                  <div class="bot-flow-chain">
-                    <!-- Nodo Inicio (Bandera Verde) -->
-                    <div class="bot-start-flag" title="Inicio del flujo">
-                      ${svgIcon('flag', 18)}
-                    </div>
-                    <div class="bot-connector-line"></div>
-                    <div class="bot-insert-anchor">
-                      <button type="button" class="bot-plus-btn js-bot-open-insert" data-after-index="-1" title="Insertar paso al inicio">
-                        ${svgIcon('plus', 15)}
-                      </button>
-                      ${botState.insertMenuAfterIndex === -1 ? renderInsertMenuHtml(-1) : ''}
-                    </div>
+                <div class="bot-canvas-viewport-wrap">
+                <div class="bot-dotted-canvas bot-dotted-canvas-horizontal" id="bot-horizontal-canvas">
+                  <div class="bot-h-stage" id="bot-h-stage" style="transform:scale(${Number(botState.canvasZoom || 1)});transform-origin:top left;">
+                    <svg class="bot-branch-svg-overlay" id="bot-branch-svg-overlay" aria-hidden="true"></svg>
+                    <div class="bot-flow-chain bot-flow-chain-horizontal">
+                      <!-- Nodo Inicio (Horizontal M3) -->
+                      <div class="bot-start-node-h" title="Inicio del flujo">
+                        <div class="bot-start-flag">
+                          ${svgIcon('flag', 18)}
+                        </div>
+                        <span class="bot-start-label">Inicio</span>
+                        <span class="bot-port bot-port-out" style="background:#10b981;"></span>
+                      </div>
 
-                    ${nodes
-                      .map((node, idx) => {
-                        const meta = NODE_META[node.type] || NODE_META.bot_says;
-                        const isSelected = botState.selectedNodeId === node.id;
-                        return `
-                          <div class="bot-connector-line"></div>
-                          <div class="bot-node-card ${isSelected ? 'selected' : ''} js-bot-select-node" data-node-id="${escapeHtml(node.id)}">
-                            <div class="bot-node-stripe" style="background:${meta.color};">
-                              <span>Paso ${idx + 1}</span>
-                            </div>
-                            <div class="bot-node-content">
-                              <div class="bot-node-header">
-                                <span class="bot-node-icon" style="background:${meta.color}18;color:${meta.color};">
-                                  ${svgIcon(meta.icon, 15)}
-                                </span>
-                                <strong>${escapeHtml(node.label || meta.title)}</strong>
+                      <div class="bot-h-connector">
+                        <div class="bot-h-line"></div>
+                        <div class="bot-insert-anchor">
+                          <button type="button" class="bot-plus-btn js-bot-open-insert" data-after-index="-1" title="Insertar paso al inicio">
+                            ${svgIcon('plus', 14)}
+                          </button>
+                          ${botState.insertMenuAfterIndex === -1 ? renderInsertMenuHtml(-1) : ''}
+                        </div>
+                        <div class="bot-h-line bot-h-line-arrow"></div>
+                      </div>
+
+                      ${nodes
+                        .map((node, idx) => {
+                          const meta = NODE_META[node.type] || NODE_META.bot_says;
+                          const isSelected = botState.selectedNodeId === node.id;
+                          const endsBranch = node.type === 'end_connection' || node.next_node_id === '__end__';
+                          return `
+                            <div class="bot-node-card bot-node-card-h ${isSelected ? 'selected' : ''} js-bot-select-node" data-node-id="${escapeHtml(node.id)}">
+                              <span class="bot-port bot-port-in"></span>
+                              <span class="bot-port bot-port-out" style="background:${meta.color};"></span>
+                              <div class="bot-node-h-top">
+                                <span class="bot-node-step-pill" style="background:${meta.color};">Paso ${idx + 1}</span>
                                 <span class="bot-node-type-badge">${meta.title}</span>
+                                ${
+                                  canEdit
+                                    ? `<button type="button" class="bot-node-delete bot-node-delete-h js-bot-remove-node" data-node-id="${escapeHtml(node.id)}" title="Eliminar paso">
+                                        ${svgIcon('trash', 13)}
+                                      </button>`
+                                    : ''
+                                }
                               </div>
-                              <p class="bot-node-summary">${escapeHtml(summarizeNode(node))}</p>
-                              ${renderNodeBranchChipsHtml(node, nodes)}
+                              <div class="bot-node-h-body">
+                                <div class="bot-node-header">
+                                  <span class="bot-node-icon" style="background:${meta.color}18;color:${meta.color};">
+                                    ${svgIcon(meta.icon, 15)}
+                                  </span>
+                                  <strong>${escapeHtml(node.label || meta.title)}</strong>
+                                </div>
+                                <p class="bot-node-summary">${escapeHtml(summarizeNode(node))}</p>
+                                ${renderNodeBranchChipsHtml(node, nodes)}
+                              </div>
                             </div>
-                            ${
-                              canEdit
-                                ? `<button type="button" class="bot-node-delete js-bot-remove-node" data-node-id="${escapeHtml(node.id)}" title="Eliminar paso">
-                                    ${svgIcon('trash', 13)}
-                                  </button>`
-                                : ''
-                            }
-                          </div>
-                          <div class="bot-connector-line"></div>
-                          <div class="bot-insert-anchor">
-                            <button type="button" class="bot-plus-btn js-bot-open-insert" data-after-index="${idx}" title="Agregar paso aquí">
-                              ${svgIcon('plus', 15)}
-                            </button>
-                            ${botState.insertMenuAfterIndex === idx ? renderInsertMenuHtml(idx) : ''}
-                          </div>
-                        `;
-                      })
-                      .join('')}
+                            <div class="bot-h-connector ${endsBranch ? 'is-branch-end' : ''}">
+                              <div class="bot-h-line"></div>
+                              <div class="bot-insert-anchor">
+                                <button type="button" class="bot-plus-btn js-bot-open-insert" data-after-index="${idx}" title="Agregar paso aquí">
+                                  ${svgIcon('plus', 14)}
+                                </button>
+                                ${botState.insertMenuAfterIndex === idx ? renderInsertMenuHtml(idx) : ''}
+                              </div>
+                              <div class="bot-h-line ${idx < nodes.length - 1 ? 'bot-h-line-arrow' : ''}"></div>
+                            </div>
+                          `;
+                        })
+                        .join('')}
+                    </div>
+                  </div>
+                </div>
+
+                  <!-- Barra flotante de Zoom y Navegación Horizontal -->
+                  <div class="bot-canvas-controls" role="toolbar" aria-label="Controles de lienzo">
+                    <button type="button" class="bot-canvas-ctrl-btn js-bot-zoom-out" title="Alejar">−</button>
+                    <span class="bot-canvas-zoom-label">${Math.round(Number(botState.canvasZoom || 1) * 100)}%</span>
+                    <button type="button" class="bot-canvas-ctrl-btn js-bot-zoom-in" title="Acercar">+</button>
+                    <button type="button" class="bot-canvas-ctrl-btn bot-canvas-ctrl-reset js-bot-zoom-reset" title="Restablecer vista">Centrar</button>
                   </div>
                 </div>
                 `
@@ -1850,4 +1877,162 @@ export function bindBotBuilderEvents(
       if (val) await executeSimulationStep(val);
     });
   });
+
+  // Controles de zoom y paneo horizontal del lienzo
+  const canvasEl = document.getElementById('bot-horizontal-canvas');
+  const stageEl = document.getElementById('bot-h-stage');
+  const svgOverlay = document.getElementById('bot-branch-svg-overlay') as SVGSVGElement | null;
+
+  document.querySelector('.js-bot-zoom-in')?.addEventListener('click', () => {
+    botState.canvasZoom = Math.min(1.3, Math.round((Number(botState.canvasZoom || 1) + 0.1) * 10) / 10);
+    rerender();
+  });
+  document.querySelector('.js-bot-zoom-out')?.addEventListener('click', () => {
+    botState.canvasZoom = Math.max(0.6, Math.round((Number(botState.canvasZoom || 1) - 0.1) * 10) / 10);
+    rerender();
+  });
+  document.querySelector('.js-bot-zoom-reset')?.addEventListener('click', () => {
+    botState.canvasZoom = 1;
+    rerender();
+    requestAnimationFrame(() => {
+      const c = document.getElementById('bot-horizontal-canvas');
+      if (c) c.scrollTo({ left: 0, top: 0, behavior: 'smooth' });
+    });
+  });
+
+  // Arrastrar fondo del lienzo para desplazarse horizontalmente con el mouse
+  if (canvasEl) {
+    let isPanning = false;
+    let startX = 0;
+    let startY = 0;
+    let scrollL = 0;
+    let scrollT = 0;
+
+    canvasEl.addEventListener('mousedown', (e) => {
+      const target = e.target as HTMLElement;
+      if (target.closest('.bot-node-card, .bot-plus-btn, .bot-insert-popover, .bot-canvas-controls, button, input, select')) {
+        return;
+      }
+      isPanning = true;
+      canvasEl.classList.add('is-panning');
+      startX = e.pageX - canvasEl.offsetLeft;
+      startY = e.pageY - canvasEl.offsetTop;
+      scrollL = canvasEl.scrollLeft;
+      scrollT = canvasEl.scrollTop;
+    });
+
+    const stopPan = () => {
+      isPanning = false;
+      canvasEl.classList.remove('is-panning');
+    };
+    canvasEl.addEventListener('mouseleave', stopPan);
+    canvasEl.addEventListener('mouseup', stopPan);
+    canvasEl.addEventListener('mousemove', (e) => {
+      if (!isPanning) return;
+      e.preventDefault();
+      const x = e.pageX - canvasEl.offsetLeft;
+      const y = e.pageY - canvasEl.offsetTop;
+      canvasEl.scrollLeft = scrollL - (x - startX);
+      canvasEl.scrollTop = scrollT - (y - startY);
+    });
+  }
+
+  // Dibujar conectores curvos SVG (Bézier) para ramificaciones y saltos entre pasos
+  const drawHorizontalBranchConnectors = () => {
+    const flow = getCurrentFlow();
+    if (!flow || !stageEl || !svgOverlay) return;
+    const nodes = parseNodes(flow.nodes_json);
+    const zoom = Number(botState.canvasZoom || 1);
+    const stageRect = stageEl.getBoundingClientRect();
+    const width = Math.max(stageEl.scrollWidth, Math.ceil(stageRect.width / zoom));
+    const height = Math.max(stageEl.scrollHeight, Math.ceil(stageRect.height / zoom));
+
+    svgOverlay.setAttribute('width', String(width));
+    svgOverlay.setAttribute('height', String(height));
+    svgOverlay.setAttribute('viewBox', `0 0 ${width} ${height}`);
+
+    type Edge = { fromId: string; toId: string; label: string; color: string };
+    const edges: Edge[] = [];
+    nodes.forEach((n, idx) => {
+      const nextSequentialId = nodes[idx + 1]?.id || '';
+      if (n.type === 'interactive_buttons' || n.type === 'interactive_list') {
+        for (const b of n.buttons || []) {
+          if (b.next_node_id && b.next_node_id !== '__end__') {
+            edges.push({ fromId: n.id, toId: b.next_node_id, label: b.title || 'Opción', color: '#4f46e5' });
+          }
+        }
+      }
+      if (n.type === 'decision_box') {
+        if (n.true_node_id && n.true_node_id !== '__end__') {
+          edges.push({ fromId: n.id, toId: n.true_node_id, label: 'SI', color: '#10b981' });
+        }
+        if (n.false_node_id && n.false_node_id !== '__end__') {
+          edges.push({ fromId: n.id, toId: n.false_node_id, label: 'NO', color: '#ef4444' });
+        }
+      }
+      if (n.next_node_id && n.next_node_id !== '__end__' && n.next_node_id !== nextSequentialId) {
+        edges.push({ fromId: n.id, toId: n.next_node_id, label: 'Luego', color: '#f97316' });
+      }
+    });
+
+    if (edges.length === 0) {
+      svgOverlay.innerHTML = '';
+      return;
+    }
+
+    const defs = `
+      <defs>
+        <marker id="bot-arrow-indigo" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#4f46e5"/></marker>
+        <marker id="bot-arrow-green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#10b981"/></marker>
+        <marker id="bot-arrow-red" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#ef4444"/></marker>
+        <marker id="bot-arrow-orange" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="#f97316"/></marker>
+      </defs>
+    `;
+
+    const paths: string[] = [];
+    edges.forEach((edge, edgeIdx) => {
+      const fromCard = stageEl.querySelector(`.bot-node-card-h[data-node-id="${CSS.escape(edge.fromId)}"]`) as HTMLElement | null;
+      const toCard = stageEl.querySelector(`.bot-node-card-h[data-node-id="${CSS.escape(edge.toId)}"]`) as HTMLElement | null;
+      if (!fromCard || !toCard) return;
+
+      const fRect = fromCard.getBoundingClientRect();
+      const tRect = toCard.getBoundingClientRect();
+
+      const x1 = (fRect.right - stageRect.left) / zoom;
+      const y1 = (fRect.top + fRect.height / 2 - stageRect.top) / zoom;
+      const x2 = (tRect.left - stageRect.left) / zoom;
+      const y2 = (tRect.top + tRect.height / 2 - stageRect.top) / zoom;
+
+      // Alternar arcos arriba / abajo y escalonar altura para evitar solapamientos
+      const lane = Math.floor(edgeIdx / 2) + 1;
+      const archDir = edgeIdx % 2 === 0 ? -1 : 1;
+      const archOffset = archDir * (95 + lane * 36);
+      const midX = (x1 + x2) / 2;
+      const ctrlY = Math.min(y1, y2) + archOffset;
+
+      const markerId =
+        edge.color === '#10b981'
+          ? 'bot-arrow-green'
+          : edge.color === '#ef4444'
+            ? 'bot-arrow-red'
+            : edge.color === '#f97316'
+              ? 'bot-arrow-orange'
+              : 'bot-arrow-indigo';
+
+      const d = `M ${x1} ${y1} C ${x1 + 55} ${ctrlY}, ${x2 - 55} ${ctrlY}, ${x2} ${y2}`;
+      const labelText = edge.label.length > 20 ? `${edge.label.slice(0, 19)}…` : edge.label;
+      const labelW = Math.max(46, labelText.length * 6.8 + 18);
+      const labelY = 0.25 * y1 + 0.5 * ctrlY + 0.25 * y2;
+
+      paths.push(`
+        <path d="${d}" fill="none" stroke="${edge.color}" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#${markerId})" opacity="0.9"/>
+        <rect x="${midX - labelW / 2}" y="${labelY - 11}" width="${labelW}" height="22" rx="11" fill="${edge.color}"/>
+        <text x="${midX}" y="${labelY + 4}" text-anchor="middle" fill="#ffffff" font-size="10.5" font-weight="700" font-family="inherit">${escapeHtml(labelText)}</text>
+      `);
+    });
+
+    svgOverlay.innerHTML = defs + paths.join('');
+  };
+
+  requestAnimationFrame(drawHorizontalBranchConnectors);
 }
