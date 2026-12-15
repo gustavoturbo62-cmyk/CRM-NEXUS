@@ -507,9 +507,9 @@ export async function handleIncomingMessageForBot(
           type: 'interactive',
           interactive: {
             type: 'buttons',
-            ...(node.header_text ? { header: { type: 'text', text: node.header_text } } : {}),
+            ...(node.header_text ? { header: String(node.header_text).slice(0, 60) } : {}),
             body: bodyText,
-            ...(node.footer_text ? { footer: node.footer_text } : {}),
+            ...(node.footer_text ? { footer: String(node.footer_text).slice(0, 60) } : {}),
             buttons: btns.map((b, idx) => ({
               id: b.id || `btn_${idx + 1}`,
               title: String(b.title || `Opción ${idx + 1}`).slice(0, 20),
@@ -537,14 +537,14 @@ export async function handleIncomingMessageForBot(
           type: 'interactive',
           interactive: {
             type: 'list',
-            ...(node.header_text ? { header: { type: 'text', text: node.header_text } } : {}),
+            ...(node.header_text ? { header: String(node.header_text).slice(0, 60) } : {}),
             body: bodyText,
-            ...(node.footer_text ? { footer: node.footer_text } : {}),
+            ...(node.footer_text ? { footer: String(node.footer_text).slice(0, 60) } : {}),
             list: {
               button_text: String(node.list_button_label || 'Ver opciones').slice(0, 20),
               sections: [
                 {
-                  title: node.label || 'Opciones',
+                  title: String(node.label || 'Opciones').slice(0, 24),
                   rows: rows.map((r, idx) => ({
                     id: r.id || `row_${idx + 1}`,
                     title: String(r.title || `Opción ${idx + 1}`).slice(0, 24),
@@ -561,7 +561,7 @@ export async function handleIncomingMessageForBot(
     } else if (node.type === 'cta_url_button') {
       const bodyText = interpolateVars(node.text || 'Abre el siguiente enlace:', vars, conv.contact_name);
       const url = interpolateVars(node.cta_url || '', vars, conv.contact_name);
-      const label = node.cta_label || 'Abrir enlace';
+      const label = String(node.cta_label || 'Abrir enlace').slice(0, 20);
       await dispatchBotOutboundMessage(conv, bodyText, {
         system_event_type: 'bot_cta',
         system_event_meta: {
@@ -574,9 +574,9 @@ export async function handleIncomingMessageForBot(
           type: 'interactive',
           interactive: {
             type: 'cta_url',
-            ...(node.header_text ? { header: { type: 'text', text: node.header_text } } : {}),
+            ...(node.header_text ? { header: String(node.header_text).slice(0, 60) } : {}),
             body: bodyText,
-            ...(node.footer_text ? { footer: node.footer_text } : {}),
+            ...(node.footer_text ? { footer: String(node.footer_text).slice(0, 60) } : {}),
             cta_url: {
               display_text: label,
               url,
@@ -613,37 +613,31 @@ export async function handleIncomingMessageForBot(
             type: 'template',
             template: {
               name: tplName,
-              language: { code: tplLang },
-              ...(params.length
-                ? {
-                    components: [
-                      {
-                        type: 'body',
-                        parameters: params.map((p) => ({ type: 'text', text: p })),
-                      },
-                    ],
-                  }
-                : {}),
+              language: tplLang,
+              ...(params.length ? { body_parameters: params } : {}),
             },
           },
         }
       );
     } else if (node.type === 'octuvia_flow') {
       const bodyText = interpolateVars(node.text || 'Completa este formulario rápido:', vars, conv.contact_name);
-      await dispatchBotOutboundMessage(conv, `${bodyText}\n[Octuvia Flow: ${node.flow_id || 'N/A'}]`, {
+      const flowCta = String(node.flow_cta || 'Abrir formulario').slice(0, 20);
+      await dispatchBotOutboundMessage(conv, bodyText, {
+        system_event_type: 'bot_flow',
+        system_event_meta: {
+          flow_id: node.flow_id || '',
+          flow_cta: flowCta,
+          flow_screen: node.flow_screen || '',
+        },
         octuviaPayload: {
           type: 'interactive',
           interactive: {
             type: 'flow',
-            body: { text: bodyText },
-            action: {
-              name: 'flow',
-              parameters: {
-                flow_message_version: '3',
-                flow_id: node.flow_id || '',
-                flow_cta: node.flow_cta || 'Abrir formulario',
-                ...(node.flow_screen ? { flow_action_payload: { screen: node.flow_screen } } : {}),
-              },
+            body: bodyText,
+            flow: {
+              id: node.flow_id || '',
+              cta: flowCta,
+              ...(node.flow_screen ? { screen: node.flow_screen } : {}),
             },
           },
         },

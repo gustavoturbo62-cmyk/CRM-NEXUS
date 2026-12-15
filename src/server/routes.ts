@@ -970,9 +970,12 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
       incomingLocationText = `${locName ? `${locName} ` : ''}https://maps.google.com/?q=${lat},${lng}`;
     }
 
-    // Extraer texto limpio (sin nunca producir "[object Object]")
+    // Extraer texto limpio (incluyendo interactive_reply y flow_reply oficiales de Octuvia)
     let incomingText =
       incomingLocationText ||
+      extractOctuviaString(contentObj?.interactive_reply?.title) ||
+      extractOctuviaString(contentObj?.interactive_reply?.id) ||
+      extractOctuviaString(contentObj?.flow_reply) ||
       extractOctuviaString(msgObj?.interactive?.button_reply?.title) ||
       extractOctuviaString(msgObj?.interactive?.button_reply?.id) ||
       extractOctuviaString(msgObj?.interactive?.list_reply?.title) ||

@@ -689,6 +689,28 @@ function renderSingleMessageHtml(
           `;
         }
 
+        if (m.system_event_type === 'bot_flow') {
+          return `
+            <div class="chat-msg-row outgoing ${isLatest ? 'latest-target' : ''}" data-msg-id="${m.id}">
+              <div class="chat-msg-bubble" style="min-width:250px;max-width:360px;">
+                <div class="chat-msg-meta">
+                  <strong>${escapeHtml(m.sender_name || 'Bot CRM')}</strong>
+                  <span style="opacity:0.75;font-size:0.68rem;">WhatsApp Flow</span>
+                </div>
+                <div class="chat-msg-text">${renderFormattedMessageText(m.body || '')}</div>
+                <div style="margin-top:0.55rem;padding:0.5rem 0.85rem;border-radius:12px;background:rgba(255,255,255,0.18);border:1px solid rgba(255,255,255,0.28);font-size:0.82rem;font-weight:700;display:flex;align-items:center;justify-content:center;gap:0.4rem;">
+                  ${svgIcon('gitBranch', 14)}
+                  <span>${escapeHtml(meta.flow_cta || 'Abrir formulario')}</span>
+                </div>
+                <div class="chat-msg-footer" style="margin-top:0.35rem;">
+                  <span>${escapeHtml(m.time_label)}</span>
+                  ${renderDeliveryChecks(m.delivery_status, m.id)}
+                </div>
+              </div>
+            </div>
+          `;
+        }
+
         if (m.system_event_type === 'ticket_created' && meta.ticket_code) {
           const prio = String(meta.priority || 'medium');
           return `

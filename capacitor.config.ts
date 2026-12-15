@@ -5,13 +5,16 @@ const config: CapacitorConfig = {
   appName: 'NexusCRM Cloud',
   webDir: 'dist/public',
   server: {
+    url: 'https://eunomiape.tech',
     androidScheme: 'https',
     cleartext: true,
+    allowNavigation: ['eunomiape.tech', '*.eunomiape.tech', '*'],
   },
   android: {
     allowMixedContent: true,
     captureInput: true,
-    webContentsDebuggingEnabled: true,
+    webContentsDebuggingEnabled: false,
+    appendUserAgent: 'NexusCRM-Android-APK',
   },
 };
 
