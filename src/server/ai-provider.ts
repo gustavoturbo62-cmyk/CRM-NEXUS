@@ -47,7 +47,7 @@ export async function getAiProviderConfig(): Promise<AiProviderConfig> {
     ai_base_url: String(row.ai_base_url || '').trim(),
     ai_model:
       String(row.ai_model || '').trim() ||
-      (provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini'),
+      (provider === 'gemini' ? 'gemini-3.5-flash-lite' : 'gpt-4o-mini'),
     ai_embedding_model:
       String(row.ai_embedding_model || '').trim() ||
       (provider === 'gemini' ? 'gemini-embedding-001' : 'text-embedding-3-small'),
@@ -147,7 +147,7 @@ export async function generateAiChatCompletion(
   }
 
   if (cfg.ai_provider === 'gemini') {
-    const model = (cfg.ai_model || 'gemini-2.5-flash').replace(/^models\//, '');
+    const model = (cfg.ai_model || 'gemini-3.5-flash-lite').replace(/^models\//, '');
     const systemParts = messages
       .filter((m) => m.role === 'system')
       .map((m) => m.content.trim())

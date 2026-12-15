@@ -287,7 +287,7 @@ export async function initializeSchema(): Promise<void> {
     ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_provider VARCHAR(30) NOT NULL DEFAULT 'gemini';
     ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_api_key TEXT NOT NULL DEFAULT '';
     ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_base_url TEXT NOT NULL DEFAULT '';
-    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_model VARCHAR(80) NOT NULL DEFAULT 'gemini-2.5-flash';
+    ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_model VARCHAR(80) NOT NULL DEFAULT 'gemini-3.5-flash-lite';
     ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_embedding_model VARCHAR(80) NOT NULL DEFAULT 'gemini-embedding-001';
     ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_temperature NUMERIC(3, 2) NOT NULL DEFAULT 0.40;
     ALTER TABLE channel_connections ADD COLUMN IF NOT EXISTS ai_max_tokens INTEGER NOT NULL DEFAULT 600;

@@ -65,7 +65,7 @@ export function createInitialAiBotWorkspaceState(): AiBotWorkspaceState {
       enabled: false,
       configured: false,
       provider: 'gemini',
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.5-flash-lite',
     },
   };
 }

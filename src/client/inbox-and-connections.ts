@@ -3380,16 +3380,16 @@ export function renderTabConnectionsHtml(
           </div>
           <div>
             <label class="form-label" for="conn-ai-model">Modelo Conversacional (Chat)</label>
-            <input type="text" id="conn-ai-model" list="conn-ai-model-presets" class="form-control" placeholder="gemini-2.5-flash o gpt-4o-mini" value="${conn.ai_model || 'gemini-2.5-flash'}" ${disabledAttr} />
+            <input type="text" id="conn-ai-model" list="conn-ai-model-presets" class="form-control" placeholder="gemini-3.5-flash-lite o gpt-4o-mini" value="${conn.ai_model || 'gemini-3.5-flash-lite'}" ${disabledAttr} />
             <datalist id="conn-ai-model-presets">
-              <option value="gemini-2.5-flash"></option>
-              <option value="gemini-2.5-pro"></option>
-              <option value="gemini-2.0-flash"></option>
+              <option value="gemini-3.5-flash-lite"></option>
+              <option value="gemini-3.5-flash"></option>
+              <option value="gemini-3.5-pro"></option>
               <option value="gpt-4o-mini"></option>
               <option value="gpt-4o"></option>
             </datalist>
             <small class="text-muted" style="font-size:0.71rem;display:block;margin-top:0.2rem;">
-              ID técnico sin espacios (ej. <code>gemini-2.5-flash</code> o <code>gpt-4o-mini</code>). No pongas el nombre de la API Key.
+              ID técnico sin espacios (ej. <code>gemini-3.5-flash-lite</code> o <code>gpt-4o-mini</code>). No pongas el nombre de la API Key.
             </small>
           </div>
           <div>
@@ -8065,7 +8065,7 @@ export function bindTabConnectionsEvents(callbacks: {
         'gemini',
       ai_api_key: val('conn-ai-api-key') ?? conn.ai_api_key ?? '',
       ai_base_url: val('conn-ai-base-url') ?? conn.ai_base_url ?? '',
-      ai_model: val('conn-ai-model') ?? conn.ai_model ?? 'gemini-2.5-flash',
+      ai_model: val('conn-ai-model') ?? conn.ai_model ?? 'gemini-3.5-flash-lite',
       ai_embedding_model: val('conn-ai-embedding-model') ?? conn.ai_embedding_model ?? 'gemini-embedding-001',
       ai_temperature: Number(val('conn-ai-temperature') ?? conn.ai_temperature ?? 0.4),
       ai_max_tokens: Number(val('conn-ai-max-tokens') ?? conn.ai_max_tokens ?? 600),
@@ -8122,7 +8122,7 @@ export function bindTabConnectionsEvents(callbacks: {
     const modelInput = document.getElementById('conn-ai-model') as HTMLInputElement | null;
     const embInput = document.getElementById('conn-ai-embedding-model') as HTMLInputElement | null;
     if (provider === 'gemini') {
-      if (modelInput && (!modelInput.value || modelInput.value.startsWith('gpt-'))) modelInput.value = 'gemini-2.5-flash';
+      if (modelInput && (!modelInput.value || modelInput.value.startsWith('gpt-'))) modelInput.value = 'gemini-3.5-flash-lite';
       if (embInput && (!embInput.value || embInput.value.startsWith('text-embedding'))) embInput.value = 'gemini-embedding-001';
     } else if (provider === 'openai') {
       if (modelInput && (!modelInput.value || modelInput.value.startsWith('gemini-'))) modelInput.value = 'gpt-4o-mini';
