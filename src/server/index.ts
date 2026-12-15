@@ -12,6 +12,7 @@ import { router } from './routes';
 import { initWhatsAppQrEngineOnBoot, getWhatsAppQrRuntimeState } from './whatsapp-qr-service';
 import { getRealtimeClientCount } from './realtime';
 import { startMasterPanelAgent } from './master-agent';
+import { startBotFollowupScheduler } from './bot-engine';
 
 dotenv.config();
 
@@ -149,6 +150,8 @@ async function startServer() {
       });
       // Conectar agente en tiempo real con el Panel Maestro (app.midominio.com) si está configurado
       startMasterPanelAgent();
+      // Iniciar programador de seguimientos automáticos del Bot (wait_followup)
+      startBotFollowupScheduler();
     });
 
     server.on('error', (err: any) => {

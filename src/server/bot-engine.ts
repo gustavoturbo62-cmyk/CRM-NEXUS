@@ -17,6 +17,7 @@ export type BotNodeType =
   | 'octuvia_webhook'
   | 'menu_options'
   | 'decision_box'
+  | 'wait_followup'
   | 'create_ticket'
   | 'assign_agent'
   | 'add_tag'
@@ -28,6 +29,7 @@ export interface BotButtonOption {
   id: string;
   title: string;
   description?: string;
+  next_node_id?: string;
 }
 
 export interface BotNode {
@@ -40,6 +42,7 @@ export interface BotNode {
   variable?: string;
   placeholder?: string;
   options?: string[];
+  option_targets?: Record<string, string>;
   buttons?: BotButtonOption[];
   list_button_label?: string;
   cta_label?: string;
@@ -63,6 +66,12 @@ export interface BotNode {
   value?: string;
   true_action?: string;
   false_action?: string;
+  true_node_id?: string;
+  false_node_id?: string;
+  next_node_id?: string;
+  delay_amount?: number;
+  delay_unit?: 'minutes' | 'hours' | 'days';
+  cancel_on_reply?: boolean;
   ticket_category?: string;
   ticket_priority?: 'low' | 'medium' | 'high' | 'critical';
   ticket_subject?: string;
@@ -415,6 +424,58 @@ async function tryCaptureSurveyResponse(conversationId: number, incomingText: st
   return true;
 }
 
+function normalizeBotMatch(s: string): string {
+  return String(s || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+function resolveOptionJumpTarget(waitNode: BotNode, customerText: string): string | null {
+  const norm = normalizeBotMatch(customerText);
+  if (!norm) return null;
+
+  if (waitNode.type === 'interactive_buttons' || waitNode.type === 'interactive_list') {
+    const items = waitNode.buttons || [];
+    for (let idx = 0; idx < items.length; idx++) {
+      const b = items[idx];
+      const byId = b.id && normalizeBotMatch(b.id) === norm;
+      const byTitle = b.title && (normalizeBotMatch(b.title) === norm || norm.includes(normalizeBotMatch(b.title)));
+      const byNum = norm === String(idx + 1);
+      if (byId || byTitle || byNum) {
+        return b.next_node_id ? String(b.next_node_id) : null;
+      }
+    }
+  } else if (waitNode.type === 'menu_options' && waitNode.option_targets) {
+    const opts = waitNode.options || [];
+    for (let idx = 0; idx < opts.length; idx++) {
+      const opt = opts[idx];
+      const byNum = norm === String(idx + 1);
+      const byTitle = opt && (normalizeBotMatch(opt) === norm || norm.includes(normalizeBotMatch(opt)));
+      if (byNum || byTitle) {
+        const target = waitNode.option_targets[String(idx + 1)] || waitNode.option_targets[opt];
+        return target ? String(target) : null;
+      }
+    }
+  }
+  return null;
+}
+
+function computeFollowupDelayMs(amount?: number, unit?: 'minutes' | 'hours' | 'days'): number {
+  const safeAmount = Math.max(1, Number(amount || 30));
+  if (unit === 'days') return safeAmount * 24 * 60 * 60 * 1000;
+  if (unit === 'hours') return safeAmount * 60 * 60 * 1000;
+  return safeAmount * 60 * 1000;
+}
+
+function formatDelayLabel(amount?: number, unit?: 'minutes' | 'hours' | 'days'): string {
+  const n = Math.max(1, Number(amount || 30));
+  if (unit === 'days') return n === 1 ? '1 día' : `${n} días`;
+  if (unit === 'hours') return n === 1 ? '1 hora' : `${n} horas`;
+  return n === 1 ? '1 minuto' : `${n} minutos`;
+}
+
 /**
  * Punto de entrada principal: se llama cuando llega un mensaje real de un contacto.
  */
@@ -424,6 +485,18 @@ export async function handleIncomingMessageForBot(
 ): Promise<void> {
   const text = String(incomingText || '').trim();
   if (!text) return;
+
+  // 0. Cancelar seguimientos automáticos pendientes que se cancelan al responder el cliente
+  try {
+    await db.query(
+      `UPDATE bot_scheduled_followups
+       SET status = 'cancelled', executed_at = CURRENT_TIMESTAMP
+       WHERE conversation_id = $1 AND status = 'pending' AND cancel_on_reply = true`,
+      [conversationId]
+    );
+  } catch {
+    // ignore if table not ready
+  }
 
   // 1. Verificar si es respuesta a una encuesta pendiente
   const capturedSurvey = await tryCaptureSurveyResponse(conversationId, text);
@@ -466,7 +539,23 @@ export async function handleIncomingMessageForBot(
         vars[waitNode.variable] = text;
       }
       vars.last_customer_message = text;
-      startIndex = waitIdx + 1;
+
+      // Ramificación inteligente por botón / opción de lista / menú
+      const jumpTarget = resolveOptionJumpTarget(waitNode, text);
+      if (jumpTarget === '__end__') {
+        await db.query(
+          `UPDATE bot_sessions SET state = 'completed', variables_json = $1::jsonb, updated_at = CURRENT_TIMESTAMP
+           WHERE conversation_id = $2 AND flow_id = $3`,
+          [JSON.stringify(vars), conversationId, flowId]
+        );
+        return;
+      }
+      if (jumpTarget) {
+        const targetIdx = nodes.findIndex((n) => n.id === jumpTarget);
+        startIndex = targetIdx >= 0 ? targetIdx : waitIdx + 1;
+      } else {
+        startIndex = waitIdx + 1;
+      }
     } else {
       startIndex = 0;
     }
@@ -481,13 +570,7 @@ export async function handleIncomingMessageForBot(
     console.log(`[BOT-ENGINE] Conv #${conversationId} (${conv.channel}) texto="${text}" -> flujos activos: ${flowsRes.rowCount}`);
     if (flowsRes.rowCount === 0) return;
 
-    const normalize = (s: string) =>
-      String(s || '')
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .trim();
-    const lower = normalize(text);
+    const lower = normalizeBotMatch(text);
     let matchedFlow: BotFlowRecord | null = null;
 
     for (const f of flowsRes.rows) {
@@ -513,7 +596,7 @@ export async function handleIncomingMessageForBot(
             .map((k) => k.trim())
             .filter(Boolean);
         }
-        if (keywords.some((kw) => kw && lower.includes(normalize(String(kw))))) {
+        if (keywords.some((kw) => kw && lower.includes(normalizeBotMatch(String(kw))))) {
           matchedFlow = f;
           break;
         }
@@ -532,14 +615,30 @@ export async function handleIncomingMessageForBot(
   }
 
   if (!flowId || nodes.length === 0) return;
+  await executeBotNodesFromIndex(conv, flowId, nodes, startIndex, vars, text);
+}
 
-  // 5. Ejecutar nodos en secuencia
-  let finalState: 'active' | 'waiting_input' | 'paused_by_agent' | 'completed' = 'completed';
+async function executeBotNodesFromIndex(
+  conv: any,
+  flowId: number,
+  nodes: BotNode[],
+  startIndex: number,
+  vars: Record<string, any>,
+  text: string
+): Promise<void> {
+  const conversationId = conv.id;
+
+  // 5. Ejecutar nodos con soporte de saltos/ramificación y seguimientos programados
+  let finalState: 'active' | 'waiting_input' | 'waiting_followup' | 'paused_by_agent' | 'completed' = 'completed';
   let currentNodeId = '';
+  let i = startIndex;
+  let stepsExecuted = 0;
 
-  for (let i = startIndex; i < nodes.length; i++) {
+  while (i >= 0 && i < nodes.length && stepsExecuted < 40) {
+    stepsExecuted++;
     const node = nodes[i];
     currentNodeId = node.id;
+    let jumped = false;
 
     if (node.type === 'bot_says') {
       const msg = interpolateVars(node.text || '', vars, conv.contact_name);
@@ -753,14 +852,59 @@ export async function handleIncomingMessageForBot(
       finalState = 'waiting_input';
       break;
     } else if (node.type === 'decision_box') {
-      const targetVal = String(vars[node.variable || 'last_customer_message'] || text).toLowerCase();
-      const cmp = String(node.value || '').toLowerCase();
+      const targetVal = normalizeBotMatch(String(vars[node.variable || 'last_customer_message'] || text));
+      const cmp = normalizeBotMatch(String(node.value || ''));
       let passed = false;
       if (node.condition === 'equals') passed = targetVal === cmp;
       else if (node.condition === 'starts_with') passed = targetVal.startsWith(cmp);
       else if (node.condition === 'not_empty') passed = targetVal.length > 0;
       else passed = targetVal.includes(cmp);
       vars[`decision_${node.id}`] = passed;
+
+      const branchTarget = passed ? node.true_node_id : node.false_node_id;
+      if (branchTarget === '__end__') {
+        finalState = 'completed';
+        break;
+      }
+      if (branchTarget) {
+        const targetIdx = nodes.findIndex((n) => n.id === branchTarget);
+        if (targetIdx >= 0) {
+          i = targetIdx;
+          jumped = true;
+        }
+      }
+    } else if (node.type === 'wait_followup') {
+      const delayMs = computeFollowupDelayMs(node.delay_amount, node.delay_unit);
+      const runAt = new Date(Date.now() + delayMs);
+      const cancelOnReply = node.cancel_on_reply !== false;
+      const nextTarget = node.next_node_id || (nodes[i + 1]?.id || '');
+
+      await db.query(
+        `INSERT INTO bot_scheduled_followups
+           (conversation_id, flow_id, node_id, next_node_id, variables_json, followup_text, cancel_on_reply, run_at, status)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, 'pending')`,
+        [
+          conversationId,
+          flowId,
+          node.id,
+          nextTarget,
+          JSON.stringify(vars),
+          node.text || '',
+          cancelOnReply,
+          runAt.toISOString(),
+        ]
+      );
+
+      await createSystemChatEvent(
+        conversationId,
+        'bot_followup_scheduled',
+        `Seguimiento automático programado en ${formatDelayLabel(node.delay_amount, node.delay_unit)}${cancelOnReply ? ' (se cancela si el cliente responde)' : ''}`,
+        { run_at: runAt.toISOString(), node_id: node.id },
+        'Bot Seguimiento'
+      );
+
+      finalState = 'waiting_followup';
+      break;
     } else if (node.type === 'create_ticket') {
       const code = await generateNextTicketCode();
       const contactId = await ensureContactForConversation(conv);
@@ -895,6 +1039,23 @@ export async function handleIncomingMessageForBot(
       finalState = 'completed';
       break;
     }
+
+    // Salto explícito al finalizar el paso (para cerrar ramas o redirigir a un paso específico)
+    if (!jumped && node.next_node_id) {
+      if (node.next_node_id === '__end__') {
+        finalState = 'completed';
+        break;
+      }
+      const nextIdx = nodes.findIndex((n) => n.id === node.next_node_id);
+      if (nextIdx >= 0) {
+        i = nextIdx;
+        jumped = true;
+      }
+    }
+
+    if (!jumped) {
+      i++;
+    }
   }
 
   // 6. Guardar/actualizar sesión del bot
@@ -908,6 +1069,80 @@ export async function handleIncomingMessageForBot(
        updated_at = CURRENT_TIMESTAMP`,
     [conversationId, flowId, currentNodeId, finalState, JSON.stringify(vars)]
   );
+}
+
+let followupSchedulerStarted = false;
+
+/**
+ * Procesa seguimientos automáticos vencidos en segundo plano (cada 30 segundos).
+ */
+export async function processDueBotFollowups(): Promise<void> {
+  try {
+    const dueRes = await db.query<any>(
+      `SELECT id FROM bot_scheduled_followups
+       WHERE status = 'pending' AND run_at <= CURRENT_TIMESTAMP
+       ORDER BY run_at ASC LIMIT 20`
+    );
+    if (dueRes.rowCount === 0) return;
+
+    for (const row of dueRes.rows) {
+      const claimed = await db.query<any>(
+        `UPDATE bot_scheduled_followups
+         SET status = 'executed', executed_at = CURRENT_TIMESTAMP
+         WHERE id = $1 AND status = 'pending'
+         RETURNING *`,
+        [row.id]
+      );
+      if (claimed.rowCount === 0) continue;
+      const job = claimed.rows[0];
+
+      try {
+        const convRes = await db.query<any>(
+          `SELECT id, channel, contact_name, contact_handle, avatar_url, bot_enabled, tags_json, octuvia_conversation_id
+           FROM omnichannel_conversations WHERE id = $1`,
+          [job.conversation_id]
+        );
+        if (convRes.rowCount === 0 || convRes.rows[0].bot_enabled === false) continue;
+        const conv = convRes.rows[0];
+
+        const flowRes = await db.query<BotFlowRecord>(
+          `SELECT * FROM bot_flows WHERE id = $1 AND is_active = true`,
+          [job.flow_id]
+        );
+        if (flowRes.rowCount === 0) continue;
+
+        const nodes = parseJsonArray<BotNode>(flowRes.rows[0].nodes_json);
+        const vars = parseJsonObject(job.variables_json);
+
+        if (job.followup_text && String(job.followup_text).trim()) {
+          await dispatchBotOutboundMessage(
+            conv,
+            interpolateVars(String(job.followup_text), vars, conv.contact_name)
+          );
+        }
+
+        if (job.next_node_id && job.next_node_id !== '__end__') {
+          const nextIdx = nodes.findIndex((n) => n.id === job.next_node_id);
+          if (nextIdx >= 0) {
+            await executeBotNodesFromIndex(conv, job.flow_id, nodes, nextIdx, vars, '');
+          }
+        }
+      } catch (err) {
+        console.error(`[BOT-FOLLOWUP] Error ejecutando seguimiento #${job.id}:`, (err as Error).message);
+      }
+    }
+  } catch {
+    // ignore transient db errors
+  }
+}
+
+export function startBotFollowupScheduler(): void {
+  if (followupSchedulerStarted) return;
+  followupSchedulerStarted = true;
+  setInterval(() => {
+    void processDueBotFollowups();
+  }, 30000);
+  console.log('[BOT-FOLLOWUP] Programador de seguimientos automáticos activo (cada 30s).');
 }
 
 /**
@@ -975,7 +1210,13 @@ export function simulateBotNodes(
     msgCursor = 1;
   }
 
-  for (const node of nodes) {
+  let i = 0;
+  let steps = 0;
+  while (i >= 0 && i < nodes.length && steps < 40) {
+    steps++;
+    const node = nodes[i];
+    let jumped = false;
+
     if (node.type === 'bot_says') {
       transcript.push({
         sender: 'bot',
@@ -997,6 +1238,15 @@ export function simulateBotNodes(
         transcript.push({ sender: 'customer', text: reply });
         if (node.variable) vars[node.variable] = reply;
         vars.last_customer_message = reply;
+        const jumpTarget = resolveOptionJumpTarget(node, reply);
+        if (jumpTarget === '__end__') break;
+        if (jumpTarget) {
+          const idx = nodes.findIndex((n) => n.id === jumpTarget);
+          if (idx >= 0) {
+            i = idx;
+            jumped = true;
+          }
+        }
       } else {
         transcript.push({ sender: 'system', text: 'Haz clic en un botón arriba o escribe una respuesta...', nodeType: node.type });
         break;
@@ -1017,6 +1267,15 @@ export function simulateBotNodes(
         transcript.push({ sender: 'customer', text: reply });
         if (node.variable) vars[node.variable] = reply;
         vars.last_customer_message = reply;
+        const jumpTarget = resolveOptionJumpTarget(node, reply);
+        if (jumpTarget === '__end__') break;
+        if (jumpTarget) {
+          const idx = nodes.findIndex((n) => n.id === jumpTarget);
+          if (idx >= 0) {
+            i = idx;
+            jumped = true;
+          }
+        }
       } else {
         transcript.push({ sender: 'system', text: 'Haz clic en una opción de la lista o escribe...', nodeType: node.type });
         break;
@@ -1086,6 +1345,15 @@ export function simulateBotNodes(
         transcript.push({ sender: 'customer', text: reply });
         if (node.variable) vars[node.variable] = reply;
         vars.last_customer_message = reply;
+        const jumpTarget = resolveOptionJumpTarget(node, reply);
+        if (jumpTarget === '__end__') break;
+        if (jumpTarget) {
+          const idx = nodes.findIndex((n) => n.id === jumpTarget);
+          if (idx >= 0) {
+            i = idx;
+            jumped = true;
+          }
+        }
       } else {
         transcript.push({ sender: 'system', text: 'Esperando selección del cliente...', nodeType: node.type });
         break;
@@ -1101,14 +1369,40 @@ export function simulateBotNodes(
         break;
       }
     } else if (node.type === 'decision_box') {
-      const val = String(vars[node.variable || 'last_customer_message'] || '').toLowerCase();
-      const cmp = String(node.value || '').toLowerCase();
-      const passed = node.condition === 'equals' ? val === cmp : val.includes(cmp);
+      const val = normalizeBotMatch(String(vars[node.variable || 'last_customer_message'] || ''));
+      const cmp = normalizeBotMatch(String(node.value || ''));
+      let passed = false;
+      if (node.condition === 'equals') passed = val === cmp;
+      else if (node.condition === 'starts_with') passed = val.startsWith(cmp);
+      else if (node.condition === 'not_empty') passed = val.length > 0;
+      else passed = val.includes(cmp);
       transcript.push({
         sender: 'system',
-        text: `Decisión "${node.label}": ${passed ? 'COINCIDE' : 'NO COINCIDE'} ("${node.value || ''}")`,
+        text: `Decisión "${node.label}": ${passed ? 'COINCIDE (Rama SI)' : 'NO COINCIDE (Rama NO)'} ("${node.value || ''}")`,
         nodeType: node.type,
       });
+      const branchTarget = passed ? node.true_node_id : node.false_node_id;
+      if (branchTarget === '__end__') break;
+      if (branchTarget) {
+        const idx = nodes.findIndex((n) => n.id === branchTarget);
+        if (idx >= 0) {
+          i = idx;
+          jumped = true;
+        }
+      }
+    } else if (node.type === 'wait_followup') {
+      transcript.push({
+        sender: 'system',
+        text: `Espera automática: ${formatDelayLabel(node.delay_amount, node.delay_unit)}${node.cancel_on_reply !== false ? ' (se cancela si el cliente responde)' : ''}`,
+        nodeType: node.type,
+      });
+      if (node.text) {
+        transcript.push({
+          sender: 'bot',
+          text: interpolateVars(node.text, vars, 'Cliente Demo'),
+          nodeType: node.type,
+        });
+      }
     } else if (node.type === 'create_ticket') {
       transcript.push({
         sender: 'system',
@@ -1153,6 +1447,16 @@ export function simulateBotNodes(
       });
       break;
     }
+
+    if (!jumped && node.next_node_id) {
+      if (node.next_node_id === '__end__') break;
+      const idx = nodes.findIndex((n) => n.id === node.next_node_id);
+      if (idx >= 0) {
+        i = idx;
+        jumped = true;
+      }
+    }
+    if (!jumped) i++;
   }
 
   return transcript;

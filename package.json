@@ -1,6 +1,6 @@
 {
   "name": "nexus-crm-saas",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Sistema SaaS CRM Profesional en TypeScript, Node.js y PostgreSQL con PWA y Motor Global de Personalización",
   "main": "dist/server/index.js",
   "scripts": {

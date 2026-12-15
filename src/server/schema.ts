@@ -332,6 +332,21 @@ export async function initializeSchema(): Promise<void> {
       UNIQUE(conversation_id, flow_id)
     );
 
+    CREATE TABLE IF NOT EXISTS bot_scheduled_followups (
+      id SERIAL PRIMARY KEY,
+      conversation_id INTEGER NOT NULL REFERENCES omnichannel_conversations(id) ON DELETE CASCADE,
+      flow_id INTEGER NOT NULL REFERENCES bot_flows(id) ON DELETE CASCADE,
+      node_id VARCHAR(80) NOT NULL,
+      next_node_id VARCHAR(80) NOT NULL DEFAULT '',
+      variables_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+      followup_text TEXT NOT NULL DEFAULT '',
+      cancel_on_reply BOOLEAN NOT NULL DEFAULT true,
+      run_at TIMESTAMPTZ NOT NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'pending', -- 'pending' | 'executed' | 'cancelled' | 'failed'
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      executed_at TIMESTAMPTZ
+    );
+
     -- =========================================================================
     -- MÓDULO CRM: Contactos 360°, Etapas Pipeline y Oportunidades (Kanban)
     -- =========================================================================

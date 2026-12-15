@@ -322,6 +322,7 @@ export type BotNodeType =
   | 'octuvia_webhook'
   | 'menu_options'
   | 'decision_box'
+  | 'wait_followup'
   | 'create_ticket'
   | 'assign_agent'
   | 'add_tag'
@@ -333,6 +334,7 @@ export interface BotButtonOption {
   id: string;
   title: string;
   description?: string;
+  next_node_id?: string;
 }
 
 export interface BotNodeItem {
@@ -345,6 +347,7 @@ export interface BotNodeItem {
   variable?: string;
   placeholder?: string;
   options?: string[];
+  option_targets?: Record<string, string>;
   buttons?: BotButtonOption[];
   list_button_label?: string;
   cta_label?: string;
@@ -368,6 +371,12 @@ export interface BotNodeItem {
   value?: string;
   true_action?: string;
   false_action?: string;
+  true_node_id?: string;
+  false_node_id?: string;
+  next_node_id?: string;
+  delay_amount?: number;
+  delay_unit?: 'minutes' | 'hours' | 'days';
+  cancel_on_reply?: boolean;
   ticket_category?: string;
   ticket_priority?: 'low' | 'medium' | 'high' | 'critical';
   ticket_subject?: string;

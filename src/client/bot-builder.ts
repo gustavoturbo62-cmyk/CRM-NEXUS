@@ -107,6 +107,7 @@ const NODE_META: Record<
   add_tag: { title: 'Aplicar Etiqueta', badge: 'Action', color: '#14b8a6', icon: 'tag', category: 'Action' },
   move_pipeline: { title: 'Mover en Pipeline CRM', badge: 'Action', color: '#6366f1', icon: 'kanban', category: 'Action' },
   decision_box: { title: 'Caja de Decisión', badge: 'Flow Action', color: '#8b5cf6', icon: 'gitBranch', category: 'Flow Action' },
+  wait_followup: { title: 'Seguimiento / Espera', badge: 'Follow-up', color: '#f97316', icon: 'clock', category: 'Flow Action' },
   custom_field: { title: 'Guardar Campo', badge: 'Flow Action', color: '#64748b', icon: 'sliders', category: 'Flow Action' },
   end_connection: { title: 'Finalizar Flujo', badge: 'Flow Action', color: '#ef4444', icon: 'xCircle', category: 'Flow Action' },
 };
@@ -218,6 +219,16 @@ function createDefaultNode(type: BotNodeType): BotNodeItem {
       };
     case 'decision_box':
       return { id, type, label: 'Evaluar Respuesta', variable: 'respuesta_cliente', condition: 'contains', value: 'soporte' };
+    case 'wait_followup':
+      return {
+        id,
+        type,
+        label: 'Seguimiento Automático',
+        delay_amount: 2,
+        delay_unit: 'hours',
+        cancel_on_reply: true,
+        text: 'Hola {{nombre}}, ¿pudiste revisar la información que te compartimos? Quedamos atentos para ayudarte.',
+      };
     case 'create_ticket':
       return { id, type, label: 'Crear Ticket', ticket_category: 'Soporte', ticket_priority: 'medium', ticket_subject: 'Ticket automático desde Bot' };
     case 'assign_agent':
@@ -285,6 +296,11 @@ function summarizeNode(node: BotNodeItem): string {
   if (node.type === 'octuvia_webhook') return `${node.webhook_method || 'POST'} ${node.webhook_url || 'Sin URL'}`;
   if (node.type === 'menu_options') return `${node.text || 'Opciones'} (${(node.options || []).length} opciones)`;
   if (node.type === 'decision_box') return `Si {{${node.variable || 'entrada'}}} ${node.condition || 'contains'} "${node.value || ''}"`;
+  if (node.type === 'wait_followup') {
+    const n = Math.max(1, Number(node.delay_amount || 2));
+    const u = node.delay_unit === 'days' ? (n === 1 ? 'día' : 'días') : node.delay_unit === 'minutes' ? (n === 1 ? 'min' : 'mins') : n === 1 ? 'hora' : 'horas';
+    return `Esperar ${n} ${u}${node.cancel_on_reply !== false ? ' (si no responde)' : ''} → ${node.text ? `"${node.text.slice(0, 60)}"` : 'continuar flujo'}`;
+  }
   if (node.type === 'create_ticket') return `Ticket [${node.ticket_priority || 'medium'}] • ${node.ticket_subject || 'Soporte'}`;
   if (node.type === 'assign_agent') return node.pause_bot !== false ? 'Asigna a asesor y pausa Bot' : 'Asigna a asesor';
   if (node.type === 'add_tag') return `Etiqueta: ${node.tag_name || 'Sin definir'}`;
@@ -292,6 +308,55 @@ function summarizeNode(node: BotNodeItem): string {
   if (node.type === 'custom_field') return `Campo "${node.field_name || ''}" ← {{${node.variable || ''}}}`;
   if (node.type === 'end_connection') return node.trigger_survey ? 'Finaliza y envía encuesta' : 'Finaliza conversación';
   return '';
+}
+
+function formatNodeTargetLabel(targetId: string | undefined, nodes: BotNodeItem[]): string {
+  if (!targetId) return '';
+  if (targetId === '__end__') return 'Fin del flujo';
+  const idx = nodes.findIndex((n) => n.id === targetId);
+  if (idx < 0) return '';
+  return `Paso ${idx + 1}: ${nodes[idx].label || NODE_META[nodes[idx].type]?.title || ''}`;
+}
+
+function renderStepTargetOptions(nodes: BotNodeItem[], currentNodeId: string, selectedTarget?: string): string {
+  const opts = [
+    `<option value="" ${!selectedTarget ? 'selected' : ''}>Siguiente paso (automático)</option>`,
+    ...nodes
+      .map((n, idx) => {
+        if (n.id === currentNodeId) return '';
+        const title = `Paso ${idx + 1}: ${escapeHtml(n.label || NODE_META[n.type]?.title || n.type)}`;
+        return `<option value="${escapeHtml(n.id)}" ${selectedTarget === n.id ? 'selected' : ''}>${title}</option>`;
+      })
+      .filter(Boolean),
+    `<option value="__end__" ${selectedTarget === '__end__' ? 'selected' : ''}>Finalizar flujo (detener rama)</option>`,
+  ];
+  return opts.join('');
+}
+
+function renderNodeBranchChipsHtml(node: BotNodeItem, nodes: BotNodeItem[]): string {
+  const chips: string[] = [];
+  if (node.type === 'interactive_buttons' || node.type === 'interactive_list') {
+    for (const b of node.buttons || []) {
+      const lbl = formatNodeTargetLabel(b.next_node_id, nodes);
+      if (lbl) {
+        chips.push(
+          `<span class="bot-branch-chip"><span class="bot-branch-key">${escapeHtml(b.title)}</span> → ${escapeHtml(lbl)}</span>`
+        );
+      }
+    }
+  }
+  if (node.type === 'decision_box') {
+    const tLbl = formatNodeTargetLabel(node.true_node_id, nodes);
+    const fLbl = formatNodeTargetLabel(node.false_node_id, nodes);
+    if (tLbl) chips.push(`<span class="bot-branch-chip is-true">SI → ${escapeHtml(tLbl)}</span>`);
+    if (fLbl) chips.push(`<span class="bot-branch-chip is-false">NO → ${escapeHtml(fLbl)}</span>`);
+  }
+  if (node.next_node_id) {
+    const nLbl = formatNodeTargetLabel(node.next_node_id, nodes);
+    if (nLbl) chips.push(`<span class="bot-branch-chip is-jump">Luego → ${escapeHtml(nLbl)}</span>`);
+  }
+  if (chips.length === 0) return '';
+  return `<div class="bot-branch-chips-row">${chips.join('')}</div>`;
 }
 
 export function renderBotBuilderModuleHtml(
@@ -526,6 +591,7 @@ export function renderBotBuilderModuleHtml(
                                 <span class="bot-node-type-badge">${meta.title}</span>
                               </div>
                               <p class="bot-node-summary">${escapeHtml(summarizeNode(node))}</p>
+                              ${renderNodeBranchChipsHtml(node, nodes)}
                             </div>
                             ${
                               canEdit
@@ -641,6 +707,7 @@ export function renderBotBuilderModuleHtml(
                       selectedNode.type === 'send_media' ||
                       selectedNode.type === 'octuvia_flow' ||
                       selectedNode.type === 'menu_options' ||
+                      selectedNode.type === 'wait_followup' ||
                       selectedNode.type === 'assign_agent' ||
                       selectedNode.type === 'end_connection';
 
@@ -697,7 +764,13 @@ export function renderBotBuilderModuleHtml(
                         <div class="m3-prop-card">
                           <label class="m3-field-card-label">
                             ${svgIcon('messageSquare', 13)}
-                            <span>${selectedNode.type === 'send_media' ? 'Texto / Pie de foto (Caption)' : 'Mensaje del Bot'}</span>
+                            <span>${
+                              selectedNode.type === 'send_media'
+                                ? 'Texto / Pie de foto (Caption)'
+                                : selectedNode.type === 'wait_followup'
+                                  ? 'Mensaje de seguimiento automático (opcional)'
+                                  : 'Mensaje del Bot'
+                            }</span>
                           </label>
                           <textarea rows="4" class="form-control js-node-prop" id="bot-node-text-area" data-prop="text" placeholder="Escribe lo que responderá el bot..." ${canEdit ? '' : 'disabled'}>${escapeHtml(selectedNode.text || '')}</textarea>
                           ${
@@ -761,18 +834,26 @@ export function renderBotBuilderModuleHtml(
                             ${(selectedNode.buttons || [])
                               .map(
                                 (b, idx) => `
-                                <div class="bot-btn-option-row">
-                                  <input type="text" class="form-control js-bot-btn-title" data-btn-idx="${idx}" maxlength="${selectedNode.type === 'interactive_buttons' ? 20 : 24}" value="${escapeHtml(b.title)}" placeholder="Título del botón" ${canEdit ? '' : 'disabled'} />
+                                <div class="bot-btn-option-row" style="flex-direction:column;align-items:stretch;gap:0.35rem;padding:0.55rem;border:1px solid var(--border);border-radius:12px;background:var(--surface);">
+                                  <div style="display:flex;gap:0.35rem;align-items:center;">
+                                    <input type="text" class="form-control js-bot-btn-title" data-btn-idx="${idx}" maxlength="${selectedNode.type === 'interactive_buttons' ? 20 : 24}" value="${escapeHtml(b.title)}" placeholder="Título del botón" ${canEdit ? '' : 'disabled'} />
+                                    ${
+                                      canEdit
+                                        ? `<button type="button" class="btn btn-danger btn-sm js-bot-del-button-opt" data-btn-idx="${idx}" title="Quitar">${svgIcon('trash', 12)}</button>`
+                                        : ''
+                                    }
+                                  </div>
                                   ${
                                     selectedNode.type === 'interactive_list'
                                       ? `<input type="text" class="form-control js-bot-btn-desc" data-btn-idx="${idx}" maxlength="72" value="${escapeHtml(b.description || '')}" placeholder="Descripción breve (opcional)" ${canEdit ? '' : 'disabled'} />`
                                       : ''
                                   }
-                                  ${
-                                    canEdit
-                                      ? `<button type="button" class="btn btn-danger btn-sm js-bot-del-button-opt" data-btn-idx="${idx}" title="Quitar">${svgIcon('trash', 12)}</button>`
-                                      : ''
-                                  }
+                                  <div style="display:flex;align-items:center;gap:0.4rem;">
+                                    <span class="text-muted" style="font-size:0.71rem;font-weight:700;white-space:nowrap;">${svgIcon('gitBranch', 11)} Si elige esto →</span>
+                                    <select class="form-select js-bot-btn-target" data-btn-idx="${idx}" style="font-size:0.78rem;padding:0.3rem 0.55rem;" ${canEdit ? '' : 'disabled'}>
+                                      ${renderStepTargetOptions(nodes, selectedNode.id, b.next_node_id)}
+                                    </select>
+                                  </div>
                                 </div>
                               `
                               )
@@ -948,6 +1029,43 @@ export function renderBotBuilderModuleHtml(
                           <label class="form-label">Valor esperado</label>
                           <input type="text" class="form-control js-node-prop" data-prop="value" value="${escapeHtml(selectedNode.value || '')}" ${canEdit ? '' : 'disabled'} />
                         </div>
+                        <div class="form-group">
+                          <label class="form-label" style="color:#059669;">Si SE CUMPLE (SI) → Ir a</label>
+                          <select class="form-select js-node-prop" data-prop="true_node_id" ${canEdit ? '' : 'disabled'}>
+                            ${renderStepTargetOptions(nodes, selectedNode.id, selectedNode.true_node_id)}
+                          </select>
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label" style="color:#dc2626;">Si NO SE CUMPLE (NO) → Ir a</label>
+                          <select class="form-select js-node-prop" data-prop="false_node_id" ${canEdit ? '' : 'disabled'}>
+                            ${renderStepTargetOptions(nodes, selectedNode.id, selectedNode.false_node_id)}
+                          </select>
+                        </div>
+                        `
+                        : ''
+                    }
+
+                    ${
+                      selectedNode.type === 'wait_followup'
+                        ? `
+                        <div class="m3-prop-card">
+                          <label class="m3-field-card-label">
+                            ${svgIcon('clock', 13)}
+                            <span>Tiempo de espera antes del seguimiento</span>
+                          </label>
+                          <div style="display:grid;grid-template-columns:1fr 1.3fr;gap:0.5rem;">
+                            <input type="number" min="1" max="720" class="form-control js-node-prop-num" data-prop="delay_amount" value="${Number(selectedNode.delay_amount || 2)}" ${canEdit ? '' : 'disabled'} />
+                            <select class="form-select js-node-prop" data-prop="delay_unit" ${canEdit ? '' : 'disabled'}>
+                              <option value="minutes" ${selectedNode.delay_unit === 'minutes' ? 'selected' : ''}>Minutos</option>
+                              <option value="hours" ${!selectedNode.delay_unit || selectedNode.delay_unit === 'hours' ? 'selected' : ''}>Horas</option>
+                              <option value="days" ${selectedNode.delay_unit === 'days' ? 'selected' : ''}>Días</option>
+                            </select>
+                          </div>
+                          <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.8rem;margin-top:0.65rem;">
+                            <input type="checkbox" class="js-node-prop-bool" data-prop="cancel_on_reply" ${selectedNode.cancel_on_reply !== false ? 'checked' : ''} ${canEdit ? '' : 'disabled'} />
+                            <span>Cancelar seguimiento si el cliente responde antes</span>
+                          </label>
+                        </div>
                         `
                         : ''
                     }
@@ -1052,7 +1170,20 @@ export function renderBotBuilderModuleHtml(
                           <span>Enviar encuesta CSAT/NPS al finalizar</span>
                         </label>
                         `
-                        : ''
+                        : `
+                        <div class="m3-prop-card" style="margin-top:0.35rem;">
+                          <label class="m3-field-card-label">
+                            ${svgIcon('gitBranch', 13)}
+                            <span>Al terminar este paso → Ir a</span>
+                          </label>
+                          <select class="form-select js-node-prop" data-prop="next_node_id" ${canEdit ? '' : 'disabled'}>
+                            ${renderStepTargetOptions(nodes, selectedNode.id, selectedNode.next_node_id)}
+                          </select>
+                          <span class="text-muted" style="font-size:0.7rem;display:block;margin-top:0.3rem;">
+                            Úsalo para cerrar una rama ("Finalizar flujo") o saltar directo a un paso de seguimiento.
+                          </span>
+                        </div>
+                        `
                     }
                   </div>
                 </aside>
@@ -1314,6 +1445,20 @@ export function bindBotBuilderEvents(
     });
   });
 
+  document.querySelectorAll('.js-bot-btn-target').forEach((el) => {
+    el.addEventListener('change', () => {
+      const idx = Number(el.getAttribute('data-btn-idx'));
+      const flow = getCurrentFlow();
+      if (!flow || !botState.selectedNodeId) return;
+      const nodes = parseNodes(flow.nodes_json);
+      const target = nodes.find((n) => n.id === botState.selectedNodeId);
+      if (!target || !Array.isArray(target.buttons) || !target.buttons[idx]) return;
+      target.buttons[idx].next_node_id = (el as HTMLSelectElement).value || '';
+      flow.nodes_json = nodes;
+      rerender();
+    });
+  });
+
   // Consultar plantillas aprobadas desde Octuvia API
   document.querySelector('.js-bot-load-octuvia-templates')?.addEventListener('click', async () => {
     try {
@@ -1440,17 +1585,46 @@ export function bindBotBuilderEvents(
   const runLocalSimulation = (nodes: BotNodeItem[], customerMessages: string[]): SimulatedTranscriptItem[] => {
     const out: SimulatedTranscriptItem[] = [];
     const vars: Record<string, string> = {};
+    const norm = (s: string) =>
+      String(s || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim();
     const interp = (s: string) =>
       String(s || '')
         .replace(/\{\{\s*nombre\s*\}\}/gi, 'Cliente Demo')
         .replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, k) => vars[k] || '');
+    const resolveBtnJump = (node: BotNodeItem, reply: string): string | null => {
+      const rNorm = norm(reply);
+      const list = node.buttons || [];
+      for (let k = 0; k < list.length; k++) {
+        const b = list[k];
+        if (
+          (b.id && norm(b.id) === rNorm) ||
+          (b.title && (norm(b.title) === rNorm || rNorm.includes(norm(b.title)))) ||
+          rNorm === String(k + 1)
+        ) {
+          return b.next_node_id || null;
+        }
+      }
+      return null;
+    };
+
     let cursor = 0;
     if (customerMessages.length > 0) {
       out.push({ sender: 'customer', text: customerMessages[0] });
       vars.last_customer_message = customerMessages[0];
       cursor = 1;
     }
-    for (const n of nodes) {
+
+    let i = 0;
+    let steps = 0;
+    while (i >= 0 && i < nodes.length && steps < 40) {
+      steps++;
+      const n = nodes[i];
+      let jumped = false;
+
       if (n.type === 'bot_says') {
         out.push({ sender: 'bot', text: interp(n.text || '(Mensaje vacío)'), nodeType: n.type });
       } else if (n.type === 'interactive_buttons') {
@@ -1467,6 +1641,15 @@ export function bindBotBuilderEvents(
           out.push({ sender: 'customer', text: r });
           if (n.variable) vars[n.variable] = r;
           vars.last_customer_message = r;
+          const jt = resolveBtnJump(n, r);
+          if (jt === '__end__') break;
+          if (jt) {
+            const idx = nodes.findIndex((x) => x.id === jt);
+            if (idx >= 0) {
+              i = idx;
+              jumped = true;
+            }
+          }
         } else {
           out.push({ sender: 'system', text: 'Haz clic en un botón arriba o escribe una respuesta...', nodeType: n.type });
           break;
@@ -1486,6 +1669,15 @@ export function bindBotBuilderEvents(
           out.push({ sender: 'customer', text: r });
           if (n.variable) vars[n.variable] = r;
           vars.last_customer_message = r;
+          const jt = resolveBtnJump(n, r);
+          if (jt === '__end__') break;
+          if (jt) {
+            const idx = nodes.findIndex((x) => x.id === jt);
+            if (idx >= 0) {
+              i = idx;
+              jumped = true;
+            }
+          }
         } else {
           out.push({ sender: 'system', text: 'Haz clic en una opción de la lista o escribe...', nodeType: n.type });
           break;
@@ -1533,7 +1725,7 @@ export function bindBotBuilderEvents(
         out.push({
           sender: 'bot',
           text: interp(n.text || 'Opciones:'),
-          buttons: (n.options || []).map((o, i) => ({ id: `opt_${i + 1}`, title: `${i + 1}. ${o}` })),
+          buttons: (n.options || []).map((o, idx) => ({ id: `opt_${idx + 1}`, title: `${idx + 1}. ${o}` })),
           nodeType: n.type,
         });
         if (cursor < customerMessages.length) {
@@ -1556,10 +1748,35 @@ export function bindBotBuilderEvents(
           break;
         }
       } else if (n.type === 'decision_box') {
-        const val = String(vars[n.variable || 'last_customer_message'] || '').toLowerCase();
-        const cmp = String(n.value || '').toLowerCase();
-        const passed = n.condition === 'equals' ? val === cmp : val.includes(cmp);
-        out.push({ sender: 'system', text: `Decisión "${n.label}": ${passed ? 'COINCIDE' : 'NO COINCIDE'}`, nodeType: n.type });
+        const val = norm(String(vars[n.variable || 'last_customer_message'] || ''));
+        const cmp = norm(String(n.value || ''));
+        const passed =
+          n.condition === 'equals'
+            ? val === cmp
+            : n.condition === 'starts_with'
+              ? val.startsWith(cmp)
+              : n.condition === 'not_empty'
+                ? val.length > 0
+                : val.includes(cmp);
+        out.push({ sender: 'system', text: `Decisión "${n.label}": ${passed ? 'COINCIDE (SI)' : 'NO COINCIDE (NO)'}`, nodeType: n.type });
+        const bt = passed ? n.true_node_id : n.false_node_id;
+        if (bt === '__end__') break;
+        if (bt) {
+          const idx = nodes.findIndex((x) => x.id === bt);
+          if (idx >= 0) {
+            i = idx;
+            jumped = true;
+          }
+        }
+      } else if (n.type === 'wait_followup') {
+        const num = Math.max(1, Number(n.delay_amount || 2));
+        const unit = n.delay_unit === 'days' ? (num === 1 ? 'día' : 'días') : n.delay_unit === 'minutes' ? 'min' : num === 1 ? 'hora' : 'horas';
+        out.push({
+          sender: 'system',
+          text: `Espera automática: ${num} ${unit}${n.cancel_on_reply !== false ? ' (se cancela si responde)' : ''}`,
+          nodeType: n.type,
+        });
+        if (n.text) out.push({ sender: 'bot', text: interp(n.text), nodeType: n.type });
       } else if (n.type === 'create_ticket') {
         out.push({ sender: 'system', text: `Acción: Se creará Ticket [${n.ticket_priority || 'medium'}] — ${n.ticket_subject || 'Soporte'}`, nodeType: n.type });
       } else if (n.type === 'assign_agent') {
@@ -1576,6 +1793,16 @@ export function bindBotBuilderEvents(
         out.push({ sender: 'system', text: `Fin del flujo${n.trigger_survey ? ' + Envío de Encuesta' : ''}`, nodeType: n.type });
         break;
       }
+
+      if (!jumped && n.next_node_id) {
+        if (n.next_node_id === '__end__') break;
+        const idx = nodes.findIndex((x) => x.id === n.next_node_id);
+        if (idx >= 0) {
+          i = idx;
+          jumped = true;
+        }
+      }
+      if (!jumped) i++;
     }
     return out;
   };
