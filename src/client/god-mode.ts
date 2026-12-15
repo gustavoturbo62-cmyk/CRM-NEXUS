@@ -81,16 +81,13 @@ export async function compressImageFileToDataUrl(
     }
     ctx.drawImage(img, 0, 0, width, height);
 
-    const webpUrl = canvas.toDataURL('image/webp', quality);
-    const chosenUrl = webpUrl.startsWith('data:image/webp')
-      ? webpUrl
-      : canvas.toDataURL('image/jpeg', quality);
-
-    const estBytes = Math.round(((chosenUrl.split(',')[1] || '').length * 3) / 4);
+    // Usar JPEG (calidad 0.82) para compresión máxima 100% compatible con WhatsApp / Octuvia API
+    const jpegUrl = canvas.toDataURL('image/jpeg', Math.min(0.85, Math.max(0.75, quality)));
+    const estBytes = Math.round(((jpegUrl.split(',')[1] || '').length * 3) / 4);
     if (estBytes > 0 && estBytes < originalSize) {
       return {
-        dataUrl: chosenUrl,
-        mimeType: chosenUrl.startsWith('data:image/webp') ? 'image/webp' : 'image/jpeg',
+        dataUrl: jpegUrl,
+        mimeType: 'image/jpeg',
         originalSize,
         compressedSize: estBytes,
       };

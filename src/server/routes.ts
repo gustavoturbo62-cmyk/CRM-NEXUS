@@ -803,19 +803,99 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
       return;
     }
 
+    // Extraer multimedia entrante (image, video, audio, document, sticker, location) desde content.* o propiedades raíz
+    const contentObj = (msgObj?.content && typeof msgObj.content === 'object' ? msgObj.content : msgObj) || {};
+    const msgKind = String(msgObj?.type || contentObj?.type || '').toLowerCase();
+
+    let incomingMediaType: 'none' | 'image' | 'video' | 'audio' | 'document' | 'sticker' = 'none';
+    let incomingMediaUrl = '';
+    let incomingMediaFilename = '';
+    let incomingMediaMimetype = '';
+    let incomingLocationText = '';
+
+    const mediaCandidates: Array<{ kind: 'image' | 'video' | 'audio' | 'document' | 'sticker'; obj: any }> = [
+      { kind: 'image', obj: contentObj.image || msgObj?.image },
+      { kind: 'video', obj: contentObj.video || msgObj?.video },
+      { kind: 'audio', obj: contentObj.audio || msgObj?.audio },
+      { kind: 'document', obj: contentObj.document || msgObj?.document },
+      { kind: 'sticker', obj: contentObj.sticker || msgObj?.sticker },
+    ];
+
+    for (const cand of mediaCandidates) {
+      if (cand.obj && typeof cand.obj === 'object') {
+        incomingMediaType = cand.kind;
+        incomingMediaUrl = String(cand.obj.url || cand.obj.link || '').trim();
+        incomingMediaFilename = String(cand.obj.filename || cand.obj.name || '').trim();
+        incomingMediaMimetype = String(cand.obj.mime_type || cand.obj.mimetype || '').trim();
+        const mediaId = String(cand.obj.id || cand.obj.media_id || '').trim();
+
+        // Si Octuvia solo envió media_id (med_...) sin url directa, consultamos GET /v1/media/{media_id}
+        if (!incomingMediaUrl && mediaId) {
+          try {
+            const connRes = await db.query('SELECT octuvia_api_key FROM channel_connections WHERE id = 1');
+            const octKey = String(connRes.rows[0]?.octuvia_api_key || '').trim();
+            if (octKey) {
+              const mResp = await fetch(
+                `https://api.octuvia.com/v1/media/${encodeURIComponent(mediaId)}`,
+                { headers: { Authorization: `Bearer ${octKey}`, Accept: 'application/json' } }
+              );
+              if (mResp.ok) {
+                const mJson = (await mResp.json().catch(() => ({}))) as any;
+                incomingMediaUrl = String(mJson?.url || mJson?.data?.url || '').trim();
+                incomingMediaFilename =
+                  incomingMediaFilename || String(mJson?.filename || mJson?.data?.filename || '').trim();
+                incomingMediaMimetype =
+                  incomingMediaMimetype || String(mJson?.mime_type || mJson?.data?.mime_type || '').trim();
+              }
+            }
+          } catch (mErr) {
+            console.warn('[OCTUVIA-MEDIA-GET] Error obteniendo media_id:', (mErr as Error).message);
+          }
+        }
+        break;
+      }
+    }
+
+    const locObj = contentObj.location || msgObj?.location;
+    if (locObj && typeof locObj === 'object' && (locObj.latitude !== undefined || locObj.lat !== undefined)) {
+      const lat = locObj.latitude ?? locObj.lat;
+      const lng = locObj.longitude ?? locObj.lng;
+      const locName = String(locObj.name || locObj.address || '').trim();
+      incomingLocationText = `${locName ? `${locName} ` : ''}https://maps.google.com/?q=${lat},${lng}`;
+    }
+
     // Extraer texto limpio (sin nunca producir "[object Object]")
-    const incomingText =
+    let incomingText =
+      incomingLocationText ||
       extractOctuviaString(msgObj?.interactive?.button_reply?.title) ||
       extractOctuviaString(msgObj?.interactive?.button_reply?.id) ||
       extractOctuviaString(msgObj?.interactive?.list_reply?.title) ||
       extractOctuviaString(msgObj?.interactive?.list_reply?.id) ||
       extractOctuviaString(msgObj?.button?.text) ||
+      extractOctuviaString(contentObj?.image?.caption) ||
+      extractOctuviaString(contentObj?.video?.caption) ||
+      extractOctuviaString(contentObj?.document?.caption) ||
       extractOctuviaString(msgObj?.content) ||
       extractOctuviaString(msgObj?.text) ||
       extractOctuviaString(msgObj?.body) ||
       extractOctuviaString(msgObj?.caption) ||
       extractOctuviaString(objData?.text) ||
       extractOctuviaString(objData?.body);
+
+    if (!incomingText && incomingMediaType !== 'none') {
+      incomingText =
+        incomingMediaType === 'image'
+          ? '[Foto]'
+          : incomingMediaType === 'video'
+          ? '[Video]'
+          : incomingMediaType === 'audio'
+          ? '[Nota de voz]'
+          : incomingMediaType === 'document'
+          ? `[Documento: ${incomingMediaFilename || 'Archivo'}]`
+          : incomingMediaType === 'sticker'
+          ? '[Sticker]'
+          : `[${msgKind || 'Archivo'}]`;
+    }
 
     const senderHandle =
       extractOctuviaString(msgObj?.from) ||
@@ -846,7 +926,7 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
       ? rawPlatform
       : 'whatsapp';
 
-    if (senderHandle && incomingText) {
+    if (senderHandle && (incomingText || incomingMediaType !== 'none')) {
       let convId: number;
       const existing = await db.query<{ id: number }>(
         `SELECT id FROM omnichannel_conversations WHERE channel = $1 AND contact_handle = $2 LIMIT 1`,
@@ -875,9 +955,19 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
       ).rows[0];
 
       const insMsg = await db.query(
-        `INSERT INTO omnichannel_messages (conversation_id, sender_type, sender_name, body, delivery_via, time_label, delivery_status)
-         VALUES ($1, 'contact', $2, $3, 'wa-api', $4, 'read') RETURNING *`,
-        [convId, senderName, incomingText, nowTime]
+        `INSERT INTO omnichannel_messages
+           (conversation_id, sender_type, sender_name, body, delivery_via, time_label, delivery_status, media_type, media_url, media_filename, media_mimetype)
+         VALUES ($1, 'contact', $2, $3, 'wa-api', $4, 'read', $5, $6, $7, $8) RETURNING *`,
+        [
+          convId,
+          senderName,
+          incomingText,
+          nowTime,
+          incomingMediaType,
+          incomingMediaUrl,
+          incomingMediaFilename,
+          incomingMediaMimetype,
+        ]
       );
       emitRealtimeEvent('message.new', {
         conversationId: convId,
@@ -1745,72 +1835,124 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
       deliveryVia = conn.wa_active_mode === 'api' ? 'wa-api' : 'wa-qr';
       if (conn.wa_active_mode === 'api' && conn.octuvia_api_key && conn.octuvia_account_id) {
         try {
-          let octPayload: Record<string, any> = {
-            account_id: conn.octuvia_account_id,
-            to: conv.contact_handle,
-          };
-
           const locMatch = cleanBody.match(/maps\.google\.com\/\?q=(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)/i);
-          if (hasMedia && absoluteMediaUrl && /^https?:\/\//i.test(absoluteMediaUrl)) {
-            if (media_type === 'image' || media_type === 'sticker') {
-              octPayload = {
-                ...octPayload,
-                type: 'image',
-                image: { link: absoluteMediaUrl, ...(cleanBody ? { caption: cleanBody } : {}) },
-              };
-            } else if (media_type === 'video') {
-              octPayload = {
-                ...octPayload,
-                type: 'video',
-                video: { link: absoluteMediaUrl, ...(cleanBody ? { caption: cleanBody } : {}) },
-              };
-            } else if (media_type === 'audio') {
-              octPayload = {
-                ...octPayload,
-                type: 'audio',
-                audio: { link: absoluteMediaUrl },
-              };
-            } else if (media_type === 'document') {
-              octPayload = {
-                ...octPayload,
-                type: 'document',
-                document: {
-                  link: absoluteMediaUrl,
-                  filename: storedMediaFilename || 'documento.pdf',
-                  ...(cleanBody ? { caption: cleanBody } : {}),
+          let octResp: globalThis.Response | null = null;
+
+          // Si tenemos archivo binario (dataUrl base64), enviarlo directo a Octuvia vía multipart/form-data
+          // (Octuvia convierte WebM/Opus a M4A automáticamente y soporta image/video/audio/document sin depender de URL externa)
+          if (hasMedia && typeof media_url === 'string' && media_url.startsWith('data:')) {
+            const m = media_url.match(/^data:([^;]+);base64,(.+)$/s);
+            if (m) {
+              const rawMime = (m[1] || storedMediaMimetype || 'application/octet-stream').split(';')[0].trim();
+              const buf = Buffer.from(m[2], 'base64');
+              const octType =
+                media_type === 'sticker'
+                  ? 'image'
+                  : (['image', 'video', 'audio', 'document'].includes(media_type) ? media_type : 'document');
+              const fname =
+                storedMediaFilename ||
+                (octType === 'image'
+                  ? 'imagen.jpg'
+                  : octType === 'video'
+                  ? 'video.mp4'
+                  : octType === 'audio'
+                  ? 'audio.webm'
+                  : 'documento.pdf');
+
+              const form = new FormData();
+              form.append('account_id', conn.octuvia_account_id);
+              form.append('to', conv.contact_handle);
+              form.append('type', octType);
+              if (cleanBody && octType !== 'audio') {
+                form.append('caption', cleanBody);
+              }
+              if (octType === 'document') {
+                form.append('filename', fname);
+              }
+              form.append('file', new Blob([buf], { type: rawMime }), fname);
+
+              octResp = await fetch('https://api.octuvia.com/v1/messages', {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${conn.octuvia_api_key}`,
+                  Accept: 'application/json',
                 },
-              };
+                body: form,
+              });
             }
-          } else if (locMatch) {
-            octPayload = {
-              ...octPayload,
-              type: 'location',
-              location: {
-                latitude: Number(locMatch[1]),
-                longitude: Number(locMatch[2]),
-                name: 'Ubicación compartida',
-              },
-            };
-          } else if (finalBody.trim()) {
-            octPayload = {
-              ...octPayload,
-              type: 'text',
-              text: { body: finalBody.trim() },
-            };
-          } else {
-            octPayload = {};
           }
 
-          if (octPayload.type) {
-            const octResp = await fetch('https://api.octuvia.com/v1/messages', {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${conn.octuvia_api_key}`,
-                'Content-Type': 'application/json',
-                Accept: 'application/json',
-              },
-              body: JSON.stringify(octPayload),
-            });
+          // Si no fue multipart (ej. URL remota ya subida, ubicación o texto), enviar JSON oficial Octuvia ({ url })
+          if (!octResp) {
+            let octPayload: Record<string, any> = {
+              account_id: conn.octuvia_account_id,
+              to: conv.contact_handle,
+            };
+
+            if (hasMedia && absoluteMediaUrl && /^https?:\/\//i.test(absoluteMediaUrl)) {
+              if (media_type === 'image' || media_type === 'sticker') {
+                octPayload = {
+                  ...octPayload,
+                  type: 'image',
+                  image: { url: absoluteMediaUrl, ...(cleanBody ? { caption: cleanBody } : {}) },
+                };
+              } else if (media_type === 'video') {
+                octPayload = {
+                  ...octPayload,
+                  type: 'video',
+                  video: { url: absoluteMediaUrl, ...(cleanBody ? { caption: cleanBody } : {}) },
+                };
+              } else if (media_type === 'audio') {
+                octPayload = {
+                  ...octPayload,
+                  type: 'audio',
+                  audio: { url: absoluteMediaUrl },
+                };
+              } else if (media_type === 'document') {
+                octPayload = {
+                  ...octPayload,
+                  type: 'document',
+                  document: {
+                    url: absoluteMediaUrl,
+                    filename: storedMediaFilename || 'documento.pdf',
+                    ...(cleanBody ? { caption: cleanBody } : {}),
+                  },
+                };
+              }
+            } else if (locMatch) {
+              octPayload = {
+                ...octPayload,
+                type: 'location',
+                location: {
+                  latitude: Number(locMatch[1]),
+                  longitude: Number(locMatch[2]),
+                  name: 'Ubicación compartida',
+                },
+              };
+            } else if (finalBody.trim()) {
+              octPayload = {
+                ...octPayload,
+                type: 'text',
+                text: { body: finalBody.trim() },
+              };
+            } else {
+              octPayload = {};
+            }
+
+            if (octPayload.type) {
+              octResp = await fetch('https://api.octuvia.com/v1/messages', {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${conn.octuvia_api_key}`,
+                  'Content-Type': 'application/json',
+                  Accept: 'application/json',
+                },
+                body: JSON.stringify(octPayload),
+              });
+            }
+          }
+
+          if (octResp) {
             if (octResp.ok) {
               initialDeliveryStatus = 'delivered';
               const octJson = (await octResp.json().catch(() => ({}))) as any;
@@ -1819,13 +1961,7 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
               );
             } else {
               const errTxt = await octResp.text().catch(() => '');
-              console.warn(
-                '[OCTUVIA-SEND] Respuesta Octuvia:',
-                octResp.status,
-                errTxt.slice(0, 300),
-                'Payload:',
-                JSON.stringify(octPayload).slice(0, 220)
-              );
+              console.warn('[OCTUVIA-SEND] Error Octuvia:', octResp.status, errTxt.slice(0, 350));
             }
           }
         } catch (octErr) {
