@@ -140,6 +140,11 @@ export async function generateAiChatCompletion(
   if (!cfg.ai_api_key) {
     throw new Error('No hay API Key de IA configurada en Conexiones (Modo Dios).');
   }
+  if (/\s/.test(cfg.ai_model)) {
+    throw new Error(
+      `El modelo "${cfg.ai_model}" no es un ID válido (no debe contener espacios). Usa por ejemplo: gemini-2.5-flash o gpt-4o-mini.`
+    );
+  }
 
   if (cfg.ai_provider === 'gemini') {
     const model = (cfg.ai_model || 'gemini-2.5-flash').replace(/^models\//, '');

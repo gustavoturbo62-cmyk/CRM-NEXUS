@@ -3380,7 +3380,17 @@ export function renderTabConnectionsHtml(
           </div>
           <div>
             <label class="form-label" for="conn-ai-model">Modelo Conversacional (Chat)</label>
-            <input type="text" id="conn-ai-model" class="form-control" placeholder="gemini-2.5-flash o gpt-4o-mini" value="${conn.ai_model || 'gemini-2.5-flash'}" ${disabledAttr} />
+            <input type="text" id="conn-ai-model" list="conn-ai-model-presets" class="form-control" placeholder="gemini-2.5-flash o gpt-4o-mini" value="${conn.ai_model || 'gemini-2.5-flash'}" ${disabledAttr} />
+            <datalist id="conn-ai-model-presets">
+              <option value="gemini-2.5-flash"></option>
+              <option value="gemini-2.5-pro"></option>
+              <option value="gemini-2.0-flash"></option>
+              <option value="gpt-4o-mini"></option>
+              <option value="gpt-4o"></option>
+            </datalist>
+            <small class="text-muted" style="font-size:0.71rem;display:block;margin-top:0.2rem;">
+              ID técnico sin espacios (ej. <code>gemini-2.5-flash</code> o <code>gpt-4o-mini</code>). No pongas el nombre de la API Key.
+            </small>
           </div>
           <div>
             <label class="form-label" for="conn-ai-embedding-model">Modelo de Embeddings (Base de Conocimientos)</label>

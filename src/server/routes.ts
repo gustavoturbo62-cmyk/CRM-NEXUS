@@ -684,7 +684,10 @@ router.post('/api/connections/ai/test', requireAuth, async (req: AuthenticatedRe
       ai_temperature: b.ai_temperature !== undefined ? Number(b.ai_temperature) : undefined,
       ai_max_tokens: b.ai_max_tokens !== undefined ? Number(b.ai_max_tokens) : undefined,
     });
-    res.status(result.ok ? 200 : 400).json(result);
+    res.status(result.ok ? 200 : 400).json({
+      ...result,
+      error: result.ok ? undefined : result.message,
+    });
   } catch (err: any) {
     res.status(500).json({ ok: false, message: err?.message || 'Error probando conexión IA' });
   }
@@ -704,7 +707,10 @@ router.post('/api/storage/r2/test', requireAuth, async (req: AuthenticatedReques
       bucketName: b.r2_bucket_name,
       publicUrl: b.r2_public_url,
     });
-    res.status(result.ok ? 200 : 400).json(result);
+    res.status(result.ok ? 200 : 400).json({
+      ...result,
+      error: result.ok ? undefined : result.message,
+    });
   } catch (err: any) {
     res.status(500).json({ ok: false, message: err.message || 'Error probando conexión R2' });
   }
