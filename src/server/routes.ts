@@ -767,11 +767,38 @@ router.post('/api/webhooks/octuvia', async (req: Request, res: Response) => {
     const msgObj = objData?.message || objData;
     console.log('[OCTUVIA-WEBHOOK]', eventType, JSON.stringify(body).slice(0, 800));
 
+    // Manejar estados de entrega en tiempo real (message.sent / message.delivered / message.read)
+    if (eventType === 'message.delivered' || eventType === 'message.read') {
+      const nextStatus = eventType === 'message.read' ? 'read' : 'delivered';
+      const extIds = [
+        String(msgObj?.id || '').trim(),
+        String(msgObj?.platform_message_id || '').trim(),
+      ].filter(Boolean);
+      if (extIds.length > 0) {
+        const updStatus = await db.query(
+          `UPDATE omnichannel_messages
+           SET delivery_status = $1
+           WHERE wa_message_id = ANY($2::text[])
+           RETURNING id, conversation_id, delivery_status`,
+          [nextStatus, extIds]
+        );
+        for (const row of updStatus.rows) {
+          emitRealtimeEvent('message.status', {
+            conversationId: row.conversation_id,
+            messageId: row.id,
+            delivery_status: row.delivery_status,
+          });
+        }
+      }
+      res.status(200).json({ received: true, statusUpdated: nextStatus });
+      return;
+    }
+
     // Ignorar ecos de mensajes salientes enviados por nosotros mismos
     const direction = String(
       msgObj?.direction || objData?.direction || rootData?.direction || ''
     ).toLowerCase();
-    if (direction === 'outbound' || msgObj?.from_me === true) {
+    if (eventType === 'message.sent' || direction === 'outbound' || msgObj?.from_me === true) {
       res.status(200).json({ received: true, ignored: 'outbound' });
       return;
     }
@@ -1764,28 +1791,42 @@ router.post('/api/inbox/conversations/:id/messages', requireAuth, async (req: Au
                 name: 'Ubicación compartida',
               },
             };
-          } else {
+          } else if (finalBody.trim()) {
             octPayload = {
               ...octPayload,
               type: 'text',
-              text: { body: finalBody },
+              text: { body: finalBody.trim() },
             };
+          } else {
+            octPayload = {};
           }
 
-          const octResp = await fetch('https://api.octuvia.com/v1/messages', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${conn.octuvia_api_key}`,
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-            },
-            body: JSON.stringify(octPayload),
-          });
-          if (octResp.ok) {
-            initialDeliveryStatus = 'delivered';
-          } else {
-            const errTxt = await octResp.text().catch(() => '');
-            console.warn('[OCTUVIA-SEND] Respuesta Octuvia:', octResp.status, errTxt.slice(0, 300));
+          if (octPayload.type) {
+            const octResp = await fetch('https://api.octuvia.com/v1/messages', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${conn.octuvia_api_key}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+              },
+              body: JSON.stringify(octPayload),
+            });
+            if (octResp.ok) {
+              initialDeliveryStatus = 'delivered';
+              const octJson = (await octResp.json().catch(() => ({}))) as any;
+              waMsgId = String(
+                octJson?.id || octJson?.data?.id || octJson?.platform_message_id || ''
+              );
+            } else {
+              const errTxt = await octResp.text().catch(() => '');
+              console.warn(
+                '[OCTUVIA-SEND] Respuesta Octuvia:',
+                octResp.status,
+                errTxt.slice(0, 300),
+                'Payload:',
+                JSON.stringify(octPayload).slice(0, 220)
+              );
+            }
           }
         } catch (octErr) {
           console.warn('[OCTUVIA-SEND] Error enviando por Octuvia API:', (octErr as Error).message);
